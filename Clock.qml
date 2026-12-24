@@ -73,22 +73,31 @@ Item {
     property string dayStr: Qt.formatDateTime(new Date(), "dddd")
     property string dateStr: Qt.formatDateTime(new Date(), "MMMM dd")
 
+    function syncClock() {
+        const now = new Date();
+        clockRoot.timeStr = Qt.formatDateTime(now, "hh:mm");
+        clockRoot.dayStr = Qt.formatDateTime(now, "dddd");
+        clockRoot.dateStr = Qt.formatDateTime(now, "MMMM dd");
+
+        if (now.getMinutes() === 0 && clockRoot.lastTriggeredHour !== now.getHours()) {
+            clockRoot.lastTriggeredHour = now.getHours();
+            clockRoot.triggerHourly();
+        }
+        // Align next wakeup precisely to the start of the next minute (60x fewer CPU wakeups!)
+        let msUntilNextMin = (60 - now.getSeconds()) * 1000 - now.getMilliseconds() + 60;
+        minuteClockTimer.interval = Math.max(500, msUntilNextMin);
+        minuteClockTimer.restart();
+    }
+
     Timer {
+        id: minuteClockTimer
         interval: 1000
         running: true
-        repeat: true
-        onTriggered: {
-            const now = new Date();
-            clockRoot.timeStr = Qt.formatDateTime(now, "hh:mm");
-            clockRoot.dayStr = Qt.formatDateTime(now, "dddd");
-            clockRoot.dateStr = Qt.formatDateTime(now, "MMMM dd");
-
-            if (now.getMinutes() === 0 && now.getSeconds() === 0 && clockRoot.lastTriggeredHour !== now.getHours()) {
-                clockRoot.lastTriggeredHour = now.getHours();
-                clockRoot.triggerHourly();
-            }
-        }
+        repeat: false
+        onTriggered: clockRoot.syncClock()
     }
+
+    Component.onCompleted: syncClock()
 
     Timer {
         id: popupDismissTimer

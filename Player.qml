@@ -2,12 +2,11 @@ import Qt5Compat.GraphicalEffects
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Shapes
-import Quickshell
-import Quickshell.Io
 
 Item {
     id: playerRoot
     anchors.fill: parent
+    property var backend: (typeof statusManager !== "undefined") ? statusManager : null
 
     // ---------------------------------------------------------
     // CORE MEDIA & MULTI-PLAYER STATE
@@ -76,7 +75,7 @@ Item {
 
     onWidthChanged: {
         if (width > 20) {
-            waveCanvas.requestPaint();
+            if (playerRoot.visible && playerRoot.width > 20) waveCanvas.requestPaint();
         }
     }
 
@@ -101,7 +100,7 @@ Item {
         if (!isDragging) {
             positionSec = clamped;
         }
-        waveCanvas.requestPaint();
+        if (playerRoot.visible && playerRoot.width > 20) waveCanvas.requestPaint();
     }
 
     function performSeek(targetSec) {
@@ -116,15 +115,11 @@ Item {
 
         setClockAnchor(clamped, now);
         positionSec = clamped;
-        waveCanvas.requestPaint();
+        if (playerRoot.visible && playerRoot.width > 20) waveCanvas.requestPaint();
 
-        let secFormatted = clamped.toFixed(2);
-        playerctlSeekProc.exec([
-            "sh", "-c",
-            "playerctl -p \"" + activePlayerName + "\" position " + secFormatted + " 2>/dev/null"
-        ]);
-
-        seekVerifyTimer.restart();
+        if (backend && backend.mediaSeek) {
+            backend.mediaSeek(activePlayerName, clamped);
+        }
     }
 
     function seekRelative(deltaSec) {
@@ -134,15 +129,14 @@ Item {
     }
 
     function refreshImmediate() {
-        fastSnapshotProc.exec([
-            "sh", "-c",
-            "playerctl -a metadata --format '{{playerName}}#|#{{status}}#|#{{position}}#|#{{mpris:length}}#|#{{title}}#|#{{artist}}#|#{{mpris:artUrl}}' 2>/dev/null"
-        ]);
-
+        if (backend && backend.mediaRefresh) {
+            backend.mediaRefresh();
+        }
         positionSec = computeLivePosition(Date.now());
-        waveCanvas.requestPaint();
-
-        if (albumImage.status === Image.Ready && trackArtUrl !== "") {
+        if (visible && width > 20) {
+            if (playerRoot.visible && playerRoot.width > 20) waveCanvas.requestPaint();
+        }
+        if (visible && albumImage.status === Image.Ready && trackArtUrl !== "") {
             artColorSampler.requestPaint();
         }
     }
@@ -156,7 +150,7 @@ Item {
             anchorPos = positionSec;
             anchorTime = now;
         }
-        waveCanvas.requestPaint();
+        if (playerRoot.visible && playerRoot.width > 20) waveCanvas.requestPaint();
     }
 
     function extractBaseApp(rawName) {
@@ -261,7 +255,7 @@ Item {
             setClockAnchor(p.pos, now);
         }
 
-        waveCanvas.requestPaint();
+        if (playerRoot.visible && playerRoot.width > 20) waveCanvas.requestPaint();
     }
 
     function cyclePlayer(step) {
@@ -278,188 +272,76 @@ Item {
     }
 
     // ---------------------------------------------------------
-    // ATOMIC COMMAND EXECUTION
+    // RUST BACKEND MPRIS BRIDGE (ZERO FORKS, ZERO IDLE POLLING)
     // ---------------------------------------------------------
-    Process { id: playerctlActionProc }
-    Process { id: playerctlSeekProc }
-
     function runPlayerctl(action) {
-        if (playerRoot.activePlayerName === "") return;
+        if (playerRoot.activePlayerName === "" || !backend || !backend.mediaAction) return;
         playerRoot.lastActionTime = Date.now();
-        let cmd = ["playerctl", "-p", playerRoot.activePlayerName];
-        if (Array.isArray(action)) {
-            cmd.push(...action);
+        let act = Array.isArray(action) ? action[0] : action;
+        backend.mediaAction(playerRoot.activePlayerName, act);
+    }
+
+    function applyBackendMedia() {
+        if (!backend) return;
+        let now = Date.now();
+        let inSeekGuard = (now - playerRoot.lastSeekTimestamp) < playerRoot.seekCooldownMs;
+        let combined = backend.mediaPlayers || [];
+
+        if (combined.length === 0) {
+            if (inSeekGuard || playerRoot.isDragging) return;
+            playerRoot.playersData = [];
+            playerRoot.playerList = [];
+            playerRoot.appInstanceCounts = ({});
+            playerRoot.playingCount = 0;
+            playerRoot.currentPlayerIndex = 0;
+            playerRoot.userPinnedPlayer = false;
+            playerRoot.syncSelectedPlayerUI(true);
+            return;
+        }
+
+        let names = [];
+        for (let i = 0; i < combined.length; i++) {
+            names.push(combined[i].instance);
+        }
+
+        playerRoot.appInstanceCounts = backend.mediaAppCounts || ({});
+        playerRoot.playingCount = backend.mediaPlayingCount || 0;
+        playerRoot.playersData = combined;
+        playerRoot.playerList = names;
+
+        let existingIdx = names.indexOf(playerRoot.activePlayerName);
+        if (existingIdx === -1) {
+            playerRoot.userPinnedPlayer = false;
+            playerRoot.currentPlayerIndex = 0;
+            playerRoot.syncSelectedPlayerUI(true);
+        } else if (playerRoot.playingCount > 0 && combined[existingIdx].status !== "Playing") {
+            if (!playerRoot.userPinnedPlayer) {
+                playerRoot.currentPlayerIndex = 0;
+                playerRoot.syncSelectedPlayerUI(true);
+            } else {
+                playerRoot.currentPlayerIndex = existingIdx;
+                playerRoot.syncSelectedPlayerUI(false);
+            }
         } else {
-            cmd.push(action);
-        }
-        playerctlActionProc.exec(cmd);
-        pollTriggerTimer.restart();
-    }
-
-    Timer {
-        id: pollTriggerTimer
-        interval: 120
-        repeat: false
-        onTriggered: {
-            playerRoot.refreshImmediate();
-        }
-    }
-
-    Timer {
-        id: seekVerifyTimer
-        interval: 450
-        repeat: false
-        onTriggered: {
-            playerRoot.refreshImmediate();
-        }
-    }
-
-    // High-performance snapshot processor
-    Process {
-        id: fastSnapshotProc
-        stdout: StdioCollector {
-            onStreamFinished: {
-                let raw = this.text ? this.text.trim() : "";
-                let now = Date.now();
-                let inSeekGuard = (now - playerRoot.lastSeekTimestamp) < playerRoot.seekCooldownMs;
-
-                if (!raw) {
-                    if (inSeekGuard || playerRoot.isDragging) return;
-                    playerRoot.playersData = [];
-                    playerRoot.playerList = [];
-                    playerRoot.appInstanceCounts = ({});
-                    playerRoot.playingCount = 0;
-                    playerRoot.currentPlayerIndex = 0;
-                    playerRoot.userPinnedPlayer = false;
-                    playerRoot.syncSelectedPlayerUI(true);
-                    return;
-                }
-
-                let lines = raw.split("\n");
-                let activeOnes = [];
-                let pausedOnes = [];
-                let stoppedOnes = [];
-                let countsByApp = {};
-
-                for (let i = 0; i < lines.length; i++) {
-                    let line = lines[i].trim();
-                    if (!line) continue;
-                    let parts = line.split("#|#");
-                    if (parts.length < 3) continue;
-
-                    let inst = parts[0] ? parts[0].trim() : "";
-                    if (!inst) continue;
-
-                    let st = parts[1] ? parts[1].trim() : "Stopped";
-                    let rawPos = parseFloat(parts[2]);
-                    if (isNaN(rawPos) || rawPos < 0) rawPos = 0;
-                    let parsedPos = rawPos > 100000 ? (rawPos / 1000000.0) : rawPos;
-
-                    let rawLen = parts.length > 3 ? parseFloat(parts[3]) : 0;
-                    if (isNaN(rawLen) || rawLen < 0) rawLen = 0;
-                    let parsedLen = rawLen > 100000 ? (rawLen / 1000000.0) : rawLen;
-
-                    let rawTitle = parts.length > 4 && parts[4] ? parts[4].trim() : "";
-                    let rawArtist = parts.length > 5 && parts[5] ? parts[5].trim() : "";
-                    let rawArt = parts.length > 6 && parts[6] ? parts[6].trim() : "";
-
-                    if (st === "Stopped" && rawTitle === "" && rawArtist === "" && lines.length > 1) {
-                        continue;
-                    }
-
-                    let baseApp = playerRoot.extractBaseApp(inst);
-                    countsByApp[baseApp] = (countsByApp[baseApp] || 0) + 1;
-
-                    let cleanBadge = playerRoot.formatPlayerBadge(inst);
-                    let item = {
-                        instance: inst,
-                        baseApp: baseApp,
-                        badgeName: cleanBadge,
-                        appInstanceIndex: countsByApp[baseApp],
-                        appTotalCount: 1,
-                        status: st,
-                        pos: parsedPos,
-                        length: parsedLen,
-                        title: rawTitle !== "" ? rawTitle : (cleanBadge + " Media"),
-                        artist: rawArtist !== "" ? rawArtist : cleanBadge,
-                        artUrl: playerRoot.sanitizeArtUrl(rawArt)
-                    };
-
-                    if (st === "Playing") {
-                        activeOnes.push(item);
-                    } else if (st === "Paused") {
-                        pausedOnes.push(item);
-                    } else {
-                        stoppedOnes.push(item);
-                    }
-                }
-
-                let combined = activeOnes.concat(pausedOnes, stoppedOnes);
-                let names = [];
-                for (let j = 0; j < combined.length; j++) {
-                    let appKey = combined[j].baseApp;
-                    combined[j].appTotalCount = countsByApp[appKey] || 1;
-                    names.push(combined[j].instance);
-                }
-
-                playerRoot.appInstanceCounts = countsByApp;
-                playerRoot.playingCount = activeOnes.length;
-                playerRoot.playersData = combined;
-                playerRoot.playerList = names;
-
-                if (combined.length === 0) {
-                    if (!inSeekGuard && !playerRoot.isDragging) {
-                        playerRoot.currentPlayerIndex = 0;
-                        playerRoot.userPinnedPlayer = false;
-                        playerRoot.syncSelectedPlayerUI(true);
-                    }
-                    return;
-                }
-
-                let existingIdx = names.indexOf(playerRoot.activePlayerName);
-
-                if (existingIdx === -1) {
-                    playerRoot.userPinnedPlayer = false;
-                    playerRoot.currentPlayerIndex = 0;
-                    playerRoot.syncSelectedPlayerUI(true);
-                } else if (activeOnes.length > 0 && combined[existingIdx].status !== "Playing") {
-                    if (!playerRoot.userPinnedPlayer) {
-                        playerRoot.currentPlayerIndex = 0;
-                        playerRoot.syncSelectedPlayerUI(true);
-                    } else {
-                        playerRoot.currentPlayerIndex = existingIdx;
-                        playerRoot.syncSelectedPlayerUI(false);
-                    }
-                } else {
-                    if (combined[existingIdx].status === "Playing" && existingIdx === 0) {
-                        playerRoot.userPinnedPlayer = false;
-                    }
-                    playerRoot.currentPlayerIndex = existingIdx;
-                    playerRoot.syncSelectedPlayerUI(false);
-                }
+            if (combined[existingIdx].status === "Playing" && existingIdx === 0) {
+                playerRoot.userPinnedPlayer = false;
             }
+            playerRoot.currentPlayerIndex = existingIdx;
+            playerRoot.syncSelectedPlayerUI(false);
         }
     }
 
-    // Periodic Background Poller
-    Timer {
-        interval: 1000
-        running: true
-        repeat: true
-        triggeredOnStart: true
-        onTriggered: {
-            if (!playerRoot.isDragging) {
-                playerRoot.refreshImmediate();
-            }
+    Connections {
+        target: playerRoot.backend
+        function onMediaUpdated() {
+            playerRoot.applyBackendMedia();
         }
     }
 
-    // Continuous Frame Interpolation & Unbounded Wave Phase Ticker
-    Timer {
+    // VSync-locked FrameAnimation — ONLY runs when Player UI is actually visible!
+    FrameAnimation {
         id: frameTicker
-        interval: 16
-        running: playerRoot.isPlaying || seekTrack.waveAmplitude > 0.01
-        repeat: true
+        running: playerRoot.visible && (playerRoot.isPlaying || seekTrack.waveAmplitude > 0.01)
 
         property double lastFrameTime: Date.now()
 
@@ -472,7 +354,6 @@ Item {
             let dt = Math.min(0.1, Math.max(0.001, (now - lastFrameTime) / 1000.0));
             lastFrameTime = now;
 
-            // Advance wave phase continuously without ever wrapping or snapping
             if (playerRoot.isPlaying) {
                 seekTrack.wavePhase = (seekTrack.wavePhase + dt * 3.2) % (Math.PI * 2000.0);
             }
@@ -481,14 +362,14 @@ Item {
                 playerRoot.positionSec = playerRoot.computeLivePosition(now);
             }
 
-            if (playerRoot.width > 20) {
-                waveCanvas.requestPaint();
+            if (playerRoot.visible && playerRoot.width > 20) {
+                if (playerRoot.visible && playerRoot.width > 20) waveCanvas.requestPaint();
             }
         }
     }
 
     Component.onCompleted: {
-        refreshImmediate();
+        applyBackendMedia();
     }
 
     SequentialAnimation {
@@ -609,7 +490,7 @@ Item {
                                 "rgba(230, 200, 150, 0.42)",
                                 "rgba(242, 217, 174, 0.92)"
                             ];
-                            waveCanvas.requestPaint();
+                            if (playerRoot.visible && playerRoot.width > 20) waveCanvas.requestPaint();
                         }
                     }
                 }
@@ -712,7 +593,7 @@ Item {
                         }
 
                         playerRoot.waveColors = extracted;
-                        waveCanvas.requestPaint();
+                        if (playerRoot.visible && playerRoot.width > 20) waveCanvas.requestPaint();
                     }
                 }
 
@@ -887,7 +768,7 @@ Item {
 
                             Timer {
                                 interval: modelData.speed + (index * 18)
-                                running: playerRoot.isPlaying
+                                running: playerRoot.visible && playerRoot.isPlaying
                                 repeat: true
                                 onTriggered: {
                                     let rnd = 0.35 + Math.random() * 0.65;
@@ -933,7 +814,7 @@ Item {
                 }
 
                 onWidthChanged: {
-                    if (width > 0) waveCanvas.requestPaint();
+                    if (width > 0) if (playerRoot.visible && playerRoot.width > 20) waveCanvas.requestPaint();
                 }
 
                 // Continuous, non-resetting phase variable driven by frameTicker
@@ -975,11 +856,11 @@ Item {
 
                     Connections {
                         target: seekTrack
-                        function onWaveAmplitudeChanged() { waveCanvas.requestPaint(); }
+                        function onWaveAmplitudeChanged() { if (playerRoot.visible && playerRoot.width > 20) waveCanvas.requestPaint(); }
                     }
                     Connections {
                         target: playerRoot
-                        function onWaveColorsChanged() { waveCanvas.requestPaint(); }
+                        function onWaveColorsChanged() { if (playerRoot.visible && playerRoot.width > 20) waveCanvas.requestPaint(); }
                     }
 
                     onPaint: {
@@ -1105,7 +986,7 @@ Item {
                         playerRoot.isDragging = true;
                         playerRoot.dragRatio = ratioFromMouse(mouse.x);
                         playerRoot.positionSec = playerRoot.dragRatio * playerRoot.lengthSec;
-                        waveCanvas.requestPaint();
+                        if (playerRoot.visible && playerRoot.width > 20) waveCanvas.requestPaint();
                     }
 
                     onPositionChanged: (mouse) => {
@@ -1113,7 +994,7 @@ Item {
                         if (pressed && playerRoot.isDragging) {
                             playerRoot.dragRatio = ratioFromMouse(mouse.x);
                             playerRoot.positionSec = playerRoot.dragRatio * playerRoot.lengthSec;
-                            waveCanvas.requestPaint();
+                            if (playerRoot.visible && playerRoot.width > 20) waveCanvas.requestPaint();
                         }
                     }
 
@@ -1128,7 +1009,7 @@ Item {
                     onCanceled: {
                         playerRoot.isDragging = false;
                         playerRoot.positionSec = playerRoot.computeLivePosition(Date.now());
-                        waveCanvas.requestPaint();
+                        if (playerRoot.visible && playerRoot.width > 20) waveCanvas.requestPaint();
                     }
 
                     onWheel: (wheel) => {
@@ -1227,7 +1108,7 @@ Item {
 
                     Shape {
                         anchors.fill: parent
-                        layer.enabled: true
+                        layer.enabled: playerRoot.visible
                         layer.samples: 4
                         opacity: controlsRow.hasActiveMedia ? 1.0 : 0.35
                         Behavior on opacity { NumberAnimation { duration: 150 } }
@@ -1374,7 +1255,7 @@ Item {
                         Shape {
                             anchors.centerIn: parent
                             width: 18; height: 18
-                            layer.enabled: true; layer.samples: 4
+                            layer.enabled: playerRoot.visible; layer.samples: 4
 
                             ShapePath {
                                 strokeWidth: 0
@@ -1466,7 +1347,7 @@ Item {
 
                     Shape {
                         anchors.fill: parent
-                        layer.enabled: true
+                        layer.enabled: playerRoot.visible
                         layer.samples: 4
                         opacity: controlsRow.hasActiveMedia ? 1.0 : 0.35
                         Behavior on opacity { NumberAnimation { duration: 150 } }

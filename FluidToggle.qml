@@ -1,7 +1,4 @@
 import QtQuick
-import QtQuick.Shapes
-import Quickshell
-import Quickshell.Io
 
 Item {
     id: toggleRoot
@@ -10,44 +7,21 @@ Item {
     property string activeColor: "#7aa2f7"
     property string inactiveColor: "#24283b"
     property string knobColor: "#ffffff"
-    
-    // Bubble Pop Sound Effect
+
+    // Bubble Pop Sound Effect (routed through Rust daemon — zero Process per toggle!)
     property string soundFile: "~/Downloads/soundreality-bubble-pop-reverb-424582.mp3"
-    // Backward-compatible fallback property
     property string soundThemeEvent: "button-toggle-on"
+    property var backend: (typeof statusManager !== "undefined") ? statusManager : null
 
     signal toggled(bool newState)
 
     implicitWidth: 44
     implicitHeight: 24
 
-    // ---------------------------------------------------------
-    // SOUND INTEGRATION ENGINE (BUBBLE POP REVERB)
-    // ---------------------------------------------------------
-    Process {
-        id: soundPlayer
-        command: [
-            "sh", "-c",
-            "FILE=" + toggleRoot.soundFile + "; " +
-            "if [ -f \"$FILE\" ]; then " +
-            "  if command -v pw-play >/dev/null 2>&1; then " +
-            "    pw-play \"$FILE\" 2>/dev/null; " +
-            "  elif command -v paplay >/dev/null 2>&1; then " +
-            "    paplay \"$FILE\" 2>/dev/null; " +
-            "  elif command -v ffplay >/dev/null 2>&1; then " +
-            "    ffplay -nodisp -autoexit -loglevel quiet \"$FILE\" 2>/dev/null; " +
-            "  elif command -v mpv >/dev/null 2>&1; then " +
-            "    mpv --no-video --really-quiet \"$FILE\" 2>/dev/null; " +
-            "  fi; " +
-            "elif command -v canberra-gtk-play >/dev/null 2>&1; then " +
-            "  canberra-gtk-play -i " + toggleRoot.soundThemeEvent + " 2>/dev/null; " +
-            "fi"
-        ]
-    }
-
     function playToggleSound() {
-        if (soundPlayer.running) soundPlayer.running = false;
-        soundPlayer.running = true;
+        if (backend && backend.playSound) {
+            backend.playSound(toggleRoot.soundFile, toggleRoot.soundThemeEvent);
+        }
     }
 
     function commitState(nextState) {
@@ -70,12 +44,8 @@ Item {
         border.width: 1.2
         antialiasing: true
 
-        Behavior on color {
-            ColorAnimation { duration: 180 }
-        }
-        Behavior on border.color {
-            ColorAnimation { duration: 180 }
-        }
+        Behavior on color { ColorAnimation { duration: 180 } }
+        Behavior on border.color { ColorAnimation { duration: 180 } }
     }
 
     // ---------------------------------------------------------

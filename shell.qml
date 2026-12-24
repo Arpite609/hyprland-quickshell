@@ -17,7 +17,7 @@ ShellRoot {
     }
 
     // ---------------------------------------------------------
-    // 1. HARDWARE AUDIO EVENT MONITOR
+    // 1. UNIFIED HARDWARE EVENT MONITOR (FED BY RUST DAEMON)
     // ---------------------------------------------------------
     Connections {
         target: statusManager
@@ -33,87 +33,17 @@ ShellRoot {
             }
             clockWidget.showVolume(statusManager.volumeLevel, statusManager.isMuted);
         }
-    }
-
-    // ---------------------------------------------------------
-    // 2. HARDWARE BRIGHTNESS EVENT MONITOR (THROTTLED & SMOOTH)
-    // ---------------------------------------------------------
-    Process {
-        id: brightnessFollower
-        running: true
-        command: [
-            "sh", "-c",
-            "BACK=$(ls -d /sys/class/backlight/* 2>/dev/null | head -n1); " +
-            "get_pct() { brightnessctl -m 2>/dev/null | cut -d, -f4 | tr -d '%'; }; " +
-            "get_pct; " +
-            "if [ -n \"$BACK\" ] && command -v inotifywait >/dev/null 2>&1; then " +
-            "  inotifywait -m -q -e modify \"$BACK/actual_brightness\" 2>/dev/null | while read -r _; do get_pct; done; " +
-            "else while true; do get_pct; sleep 0.35; done; fi"
-        ]
-
-        stdout: SplitParser {
-            onRead: (line) => {
-                let p = parseInt(line.trim(), 10);
-                if (!isNaN(p) && p !== clockWidget.currentBrightness) {
-                    if (islandRoot.autoHideMode && !islandRoot.isExpanded) {
-                        islandRoot.showTemporaryPill(2200);
-                    }
-                    clockWidget.showBrightness(p);
+        function onBrightnessHardwareChanged(level) {
+            if (level !== clockWidget.currentBrightness) {
+                if (islandRoot.autoHideMode && !islandRoot.isExpanded) {
+                    islandRoot.showTemporaryPill(2200);
                 }
+                clockWidget.showBrightness(level);
             }
         }
-    }
-
-    // ---------------------------------------------------------
-    // 3. HARDWARE LOCK KEY EVENT MONITOR (WAYLAND / SYSFS / X11)
-    // ---------------------------------------------------------
-    property int lastCapsVal: -1
-    property int lastNumVal: -1
-
-    Process {
-        id: lockStateMonitor
-        running: true
-        command: [
-            "sh", "-c",
-            "get_led() { " +
-            "  c=$(cat /sys/class/leds/*::capslock/brightness 2>/dev/null | head -n1); " +
-            "  n=$(cat /sys/class/leds/*::numlock/brightness 2>/dev/null | head -n1); " +
-            "  if [ -n \"$c\" ] && [ -n \"$n\" ]; then " +
-            "    echo \"$c $n\"; " +
-            "  elif command -v xset >/dev/null 2>&1; then " +
-            "    q=$(xset q 2>/dev/null); " +
-            "    echo \"$q\" | awk '/Caps Lock:/ { c=($4==\"on\"?1:0); n=($8==\"on\"?1:0); print c, n }'; " +
-            "  fi; " +
-            "}; " +
-            "while true; do get_led; sleep 0.15; done"
-        ]
-        stdout: SplitParser {
-            onRead: (line) => {
-                let text = line ? line.trim() : "";
-                if (!text) return;
-                let parts = text.split(" ");
-                if (parts.length < 2) return;
-
-                let caps = parseInt(parts[0], 10);
-                let num = parseInt(parts[1], 10);
-                if (isNaN(caps) || isNaN(num)) return;
-
-                if (root.lastCapsVal === -1) {
-                    root.lastCapsVal = caps;
-                    root.lastNumVal = num;
-                    return;
-                }
-
-                if (caps !== root.lastCapsVal) {
-                    root.lastCapsVal = caps;
-                    islandRoot.showTemporaryPill(1100);
-                    clockWidget.showLock("caps", caps > 0);
-                } else if (num !== root.lastNumVal) {
-                    root.lastNumVal = num;
-                    islandRoot.showTemporaryPill(1100);
-                    clockWidget.showLock("num", num > 0);
-                }
-            }
+        function onLockKeyChanged(keyName, active) {
+            islandRoot.showTemporaryPill(1100);
+            clockWidget.showLock(keyName, active);
         }
     }
 
@@ -312,10 +242,10 @@ ShellRoot {
                 islandRoot.forceActiveFocus();
                 if (targetMode === "apps") {
                     appsContainer.forceActiveFocus();
-                    appPickerView.resetAndFocus();
+                    if (appLoader.item) appLoader.item.resetAndFocus();
                 } else if (targetMode === "wallpaper") {
                     wallpaperContainer.forceActiveFocus();
-                    wallView.forceActiveFocus();
+                    if (wallLoader.item) wallLoader.item.forceActiveFocus();
                 } else if (targetMode === "music" || targetMode === "lyrics") {
                     musicContainer.forceActiveFocus();
                     mainPlayer.forceActiveFocus();
@@ -416,7 +346,7 @@ ShellRoot {
                 anchors.right: singularityPill.left
                 anchors.rightMargin: -6
                 height: 40
-                layer.enabled: true
+                layer.enabled: visible
                 layer.samples: 4
                 z: 18
 
@@ -548,10 +478,28 @@ ShellRoot {
                     Behavior on scale { NumberAnimation { duration: 220; easing.type: Easing.OutBack } }
 
                     Row {
+                        id: miniCavaRow
                         anchors.centerIn: parent
                         spacing: 1.8
 
+                        // Single consolidated timer instead of 5 separate timers, gated on visibility!
+                        Timer {
+                            interval: 110
+                            running: mainPlayer.isPlaying && musicCirclePill.shouldDisplay && !islandRoot.isVisuallyHidden
+                            repeat: true
+                            onTriggered: {
+                                for (let i = 0; i < miniCavaRepeater.count; i++) {
+                                    let bar = miniCavaRepeater.itemAt(i);
+                                    if (bar) {
+                                        let rnd = 0.30 + Math.random() * 0.70;
+                                        bar.currentH = Math.max(2.8, bar.maxBarH * rnd);
+                                    }
+                                }
+                            }
+                        }
+
                         Repeater {
+                            id: miniCavaRepeater
                             model: [
                                 { maxH: 12, speed: 110, fall: 200, color: "#7aa2f7" },
                                 { maxH: 17, speed: 90,  fall: 240, color: "#bb9af7" },
@@ -562,33 +510,24 @@ ShellRoot {
 
                             Rectangle {
                                 id: miniCava
+                                readonly property real maxBarH: modelData.maxH
                                 width: 2.2
                                 radius: 1.1
-                                color: (islandRoot.mode === "music" || islandRoot.mode === "lyrics") 
-                                    ? "#bb9af7" 
+                                color: (islandRoot.mode === "music" || islandRoot.mode === "lyrics")
+                                    ? "#bb9af7"
                                     : (mainPlayer.isPlaying ? modelData.color : "#565f89")
                                 anchors.verticalCenter: parent.verticalCenter
-                                
+
                                 property real currentH: 2.8
                                 height: mainPlayer.isPlaying ? currentH : 2.8
 
                                 Behavior on height {
-                                    NumberAnimation { 
+                                    NumberAnimation {
                                         duration: miniCava.currentH > miniCava.height ? modelData.speed : modelData.fall
-                                        easing.type: miniCava.currentH > miniCava.height ? Easing.OutCubic : Easing.InQuad 
+                                        easing.type: miniCava.currentH > miniCava.height ? Easing.OutCubic : Easing.InQuad
                                     }
                                 }
                                 Behavior on color { ColorAnimation { duration: 160 } }
-
-                                Timer {
-                                    interval: modelData.speed + (index * 16)
-                                    running: mainPlayer.isPlaying && musicCirclePill.shouldDisplay
-                                    repeat: true
-                                    onTriggered: {
-                                        let rnd = 0.30 + Math.random() * 0.70;
-                                        miniCava.currentH = Math.max(2.8, modelData.maxH * rnd);
-                                    }
-                                }
                             }
                         }
                     }
@@ -933,7 +872,7 @@ ShellRoot {
                     }
                 }
 
-                // 1. Calendar / System Overview View
+                // 1. Calendar / System Overview View (Lazy Loader)
                 Item {
                     id: calendarContainer
                     anchors.fill: parent
@@ -941,13 +880,15 @@ ShellRoot {
                     z: 15
                     visible: (islandRoot.mode === "calendar") || (islandRoot.activeView === "calendar" && eventHorizonCard.height > 0)
 
-                    SystemOverview {
-                        id: systemOverviewView
+                    Loader {
+                        id: systemOverviewLoader
                         anchors.fill: parent
+                        active: calendarContainer.visible
+                        source: "SystemOverview.qml"
                     }
                 }
 
-                // 2. Apps View
+                // 2. Apps View (Lazy Loader)
                 Item {
                     id: appsContainer
                     focus: true
@@ -957,20 +898,25 @@ ShellRoot {
                     z: 15
                     visible: (islandRoot.mode === "apps") || (islandRoot.activeView === "apps" && eventHorizonCard.height > 0)
                     onVisibleChanged: {
-                        if (visible && islandRoot.mode === "apps") {
-                            appPickerView.resetAndFocus();
+                        if (visible && islandRoot.mode === "apps" && appLoader.item) {
+                            appLoader.item.resetAndFocus();
                         }
                     }
 
-                    App {
-                        id: appPickerView
+                    Loader {
+                        id: appLoader
                         anchors.fill: parent
-                        focus: true
-                        onAppLaunched: islandRoot.collapseIsland()
+                        active: appsContainer.visible
+                        source: "App.qml"
+                        onLoaded: {
+                            item.focus = true;
+                            item.appLaunched.connect(islandRoot.collapseIsland);
+                            if (islandRoot.mode === "apps") item.resetAndFocus();
+                        }
                     }
                 }
 
-                // 3. Music View (Unified Source of Truth for MPRIS)
+                // 3. Music View (Unified Source of Truth for MPRIS — Rust-backed, 0% idle CPU)
                 Item {
                     id: musicContainer
                     focus: true
@@ -979,12 +925,13 @@ ShellRoot {
                     height: parent.height - 24
                     clip: true
                     z: 15
-                    visible: islandRoot.mode === "music" || islandRoot.activeView === "music"
+                    visible: (islandRoot.mode === "music") || (islandRoot.activeView === "music" && eventHorizonCard.height > 0)
 
                     Player {
                         id: mainPlayer
                         anchors.fill: parent
                         focus: true
+                        backend: statusManager
 
                         function evaluateTrackPopup() {
                             if (mainPlayer.trackTitle !== "" && mainPlayer.trackTitle !== "No Media Playing") {
@@ -1040,7 +987,7 @@ ShellRoot {
                     }
                 }
 
-                // 4. Lyrics View
+                // 4. Lyrics View (Lazy Loader)
                 Item {
                     id: lyricsContainer
                     anchors.centerIn: parent
@@ -1050,12 +997,16 @@ ShellRoot {
                     z: 15
                     visible: (islandRoot.mode === "lyrics") || (islandRoot.activeView === "lyrics" && eventHorizonCard.height > 0)
 
-                    Lyrics {
-                        id: islandLyricsView
+                    Loader {
+                        id: lyricsLoader
                         anchors.fill: parent
-                        trackTitle: mainPlayer.trackTitle
-                        trackArtist: mainPlayer.trackArtist
-                        currentPositionSec: mainPlayer.positionSec
+                        active: lyricsContainer.visible
+                        sourceComponent: Lyrics {
+                            backend: statusManager
+                            trackTitle: mainPlayer.trackTitle
+                            trackArtist: mainPlayer.trackArtist
+                            currentPositionSec: mainPlayer.positionSec
+                        }
                     }
 
                     MouseArea {
@@ -1075,7 +1026,7 @@ ShellRoot {
                     }
                 }
 
-                // 5. Wallpaper View
+                // 5. Wallpaper View (Lazy Loader — releases all thumbnail textures when closed!)
                 Item {
                     id: wallpaperContainer
                     focus: true
@@ -1086,15 +1037,18 @@ ShellRoot {
                     z: 15
                     visible: (islandRoot.mode === "wallpaper") || (islandRoot.activeView === "wallpaper" && eventHorizonCard.height > 0)
 
-                    Wall {
-                        id: wallView
+                    Loader {
+                        id: wallLoader
                         anchors.fill: parent
-                        focus: true
+                        active: wallpaperContainer.visible
+                        sourceComponent: Wall {
+                            focus: true
+                            backend: statusManager
+                        }
                     }
                 }
 
-                // 6. Merged Network View
-                // 6. Merged Network View
+                // 6. Merged Network View (Lazy Loader)
                 Item {
                     id: networkContainer
                     anchors.fill: parent
@@ -1108,13 +1062,17 @@ ShellRoot {
                         }
                     }
 
-                    NetworkPage {
+                    Loader {
+                        id: networkLoader
                         anchors.fill: parent
-                        rootPill: statusManager
+                        active: networkContainer.visible
+                        sourceComponent: NetworkPage {
+                            rootPill: statusManager
+                        }
                     }
                 }
 
-                // 7. Merged Hardware & Audio View
+                // 7. Merged Hardware & Audio View (Lazy Loader)
                 Item {
                     id: hardwareContainer
                     anchors.fill: parent
@@ -1122,13 +1080,17 @@ ShellRoot {
                     z: 15
                     visible: (islandRoot.mode === "hardware") || (islandRoot.activeView === "hardware" && eventHorizonCard.height > 0)
 
-                    HardwarePage {
+                    Loader {
+                        id: hardwareLoader
                         anchors.fill: parent
-                        rootPill: statusManager
+                        active: hardwareContainer.visible
+                        sourceComponent: HardwarePage {
+                            rootPill: statusManager
+                        }
                     }
                 }
 
-                // 8. Merged Battery & Power View
+                // 8. Merged Battery & Power View (Lazy Loader)
                 Item {
                     id: powerContainer
                     anchors.fill: parent
@@ -1136,9 +1098,13 @@ ShellRoot {
                     z: 15
                     visible: (islandRoot.mode === "power") || (islandRoot.activeView === "power" && eventHorizonCard.height > 0)
 
-                    PowerPage {
+                    Loader {
+                        id: powerLoader
                         anchors.fill: parent
-                        rootPill: statusManager
+                        active: powerContainer.visible
+                        sourceComponent: PowerPage {
+                            rootPill: statusManager
+                        }
                     }
                 }
 

@@ -9,6 +9,17 @@ Item {
     height: 0
 
     // ---------------------------------------------------------
+    // SIGNALS FOR EVENT-DRIVEN HARDWARE & SUBSYSTEM UPDATES
+    // ---------------------------------------------------------
+    signal brightnessHardwareChanged(int level)
+    signal lockKeyChanged(string keyName, bool active)
+    signal mediaUpdated()
+    signal lyricsReceived(var payload)
+    signal weatherReceived(var payload)
+    signal wallFoldersReceived(var payload)
+    signal wallImagesReceived(var payload)
+
+    // ---------------------------------------------------------
     // SYSTEM STATES: POWER & BATTERY
     // ---------------------------------------------------------
     property int batteryLevel: 100
@@ -31,6 +42,12 @@ Item {
     property var audioStreamsList: []
 
     // ---------------------------------------------------------
+    // SYSTEM STATES: LOCK KEYS
+    // ---------------------------------------------------------
+    property bool capsLockActive: false
+    property bool numLockActive: false
+
+    // ---------------------------------------------------------
     // SYSTEM STATES: NETWORK & BLUETOOTH
     // ---------------------------------------------------------
     property bool wifiConnected: false
@@ -49,392 +66,346 @@ Item {
     property int btBatteryLevel: -1
     property string btAudioProfile: "Hi-Fi (A2DP)"
     property var scannedBtList: []
-    // Add around line 50 in StatusManager.qml:
+
     property bool isExpanded: false
     property string activeCard: "network"
-    
     property string networkTabMode: "wifi"
-    readonly property bool isScanningNetwork: scanNetworkProc.running || btScanActionProc.running
+    property bool isScanningNetwork: false
 
     // ---------------------------------------------------------
-    // HARDWARE & NETWORK ACTION PROCESSES
+    // SYSTEM STATES: HYPRLAND MONITOR
     // ---------------------------------------------------------
-    Process { id: brightActionProc }
-    Process { id: volActionProc }
-    Process { id: shellActionProc }
-    Process { id: wifiToggleProc }
-    Process { id: btToggleProc }
-    Process { id: btScanActionProc }
+    property string monitorName: "eDP-1"
+    property string monitorResolution: "1920x1080"
+    property string monitorRefresh: "60Hz"
+    property real monitorScale: 1.0
 
-    Timer {
-        id: volumeSyncTimer
-        interval: 120
-        repeat: false
-        onTriggered: {
-            if (!volQueryProc.running) volQueryProc.running = true;
+    // ---------------------------------------------------------
+    // SYSTEM STATES: MEDIA (MPRIS) & WEATHER
+    // ---------------------------------------------------------
+    property var mediaPlayers: []
+    property var mediaAppCounts: ({})
+    property int mediaPlayingCount: 0
+    readonly property bool hasActiveMedia: mediaPlayers.length > 0
+    readonly property bool isAnyMediaPlaying: mediaPlayingCount > 0
+    property var weatherData: null
+
+    // Notify Rust backend when active card/expansion changes so it gates heavy queries
+    onIsExpandedChanged: notifyViewState()
+    onActiveCardChanged: notifyViewState()
+
+    function notifyViewState() {
+        sendCmd({
+            cmd: "set_view",
+            view: activeCard || "collapsed",
+            expanded: isExpanded
+        });
+    }
+
+    // ---------------------------------------------------------
+    // SINGLE PERSISTENT RUST BACKEND DAEMON (NDJSON STDIO)
+    // ---------------------------------------------------------
+    readonly property string configDir: {
+        let u = Qt.resolvedUrl(".").toString();
+        return u.startsWith("file://") ? u.substring(7) : u;
+    }
+
+    Process {
+        id: rustDaemon
+        running: true
+        stdinEnabled: true
+        command: [
+            "sh", "-c",
+            "DIR=\"" + statusManagerRoot.configDir + "\"; " +
+            "if [ -x \"$DIR/bin/qs-shell-daemon\" ]; then exec \"$DIR/bin/qs-shell-daemon\"; " +
+            "elif [ -x \"$DIR/backend/target/release/qs-shell-daemon\" ]; then exec \"$DIR/backend/target/release/qs-shell-daemon\"; " +
+            "elif command -v qs-shell-daemon >/dev/null 2>&1; then exec qs-shell-daemon; " +
+            "else echo '{\"type\":\"error\",\"msg\":\"qs-shell-daemon not built\"}' >&2; exit 1; fi"
+        ]
+
+        stdout: SplitParser {
+            onRead: (line) => {
+                let raw = line ? line.trim() : "";
+                if (!raw) return;
+                try {
+                    let ev = JSON.parse(raw);
+                    statusManagerRoot.handleDaemonEvent(ev);
+                } catch (e) {}
+            }
+        }
+
+        onExited: (code) => {
+            if (code !== 0) {
+                daemonRestartTimer.restart();
+            }
         }
     }
 
+    Timer {
+        id: daemonRestartTimer
+        interval: 2500
+        repeat: false
+        onTriggered: {
+            if (!rustDaemon.running) rustDaemon.running = true;
+        }
+    }
+
+    function sendCmd(obj) {
+        if (!rustDaemon.running) return;
+        try {
+            rustDaemon.write(JSON.stringify(obj) + "\n");
+        } catch (e) {}
+    }
+
+    function handleDaemonEvent(ev) {
+        if (!ev || !ev.type) return;
+
+        switch (ev.type) {
+        case "brightness":
+            if (ev.level !== brightnessLevel) {
+                brightnessLevel = ev.level;
+            }
+            if (ev.user_triggered) {
+                brightnessHardwareChanged(ev.level);
+            }
+            break;
+
+        case "lock_state":
+            if (ev.initial) {
+                capsLockActive = !!ev.caps;
+                numLockActive = !!ev.num;
+            } else {
+                if (!!ev.caps !== capsLockActive) {
+                    capsLockActive = !!ev.caps;
+                    lockKeyChanged("caps", capsLockActive);
+                } else if (!!ev.num !== numLockActive) {
+                    numLockActive = !!ev.num;
+                    lockKeyChanged("num", numLockActive);
+                }
+            }
+            break;
+
+        case "audio":
+            if (Date.now() - lastVolumeAdjustTime >= 90) {
+                volumeLevel = Math.max(0, Math.min(maxVolumeLevel, ev.volume));
+                isMuted = !!ev.muted;
+            }
+            if (ev.sink_name) defaultAudioSinkName = ev.sink_name;
+            break;
+
+        case "audio_streams":
+            audioStreamsList = ev.streams || [];
+            break;
+
+        case "battery":
+            batteryLevel = Math.max(0, Math.min(100, ev.level));
+            isCharging = !!ev.charging;
+            statusText = ev.status_text || (isCharging ? "Charging" : "On Battery");
+            if (ev.power_profile) powerProfile = ev.power_profile;
+            break;
+
+        case "network_status":
+            wifiEnabled = !!ev.wifi_enabled;
+            wifiConnected = !!ev.wifi_connected;
+            wifiSsid = ev.wifi_ssid || "";
+            wifiSignalPercent = ev.wifi_signal || 0;
+            wifiFreq = ev.wifi_freq || "2412.0";
+            wifiSecurity = ev.wifi_security || "WPA2";
+            wifiIp = ev.wifi_ip || "127.0.0.1";
+            btEnabled = !!ev.bt_enabled;
+            btConnected = !!ev.bt_connected;
+            btDeviceName = ev.bt_device_name || "";
+            btDeviceMac = ev.bt_device_mac || "No Device";
+            btBatteryLevel = (typeof ev.bt_battery === "number") ? ev.bt_battery : -1;
+            break;
+
+        case "network_scan":
+            isScanningNetwork = !!ev.scanning;
+            if (ev.wifi_list !== null && ev.wifi_list !== undefined) {
+                scannedWifiList = ev.wifi_list;
+            }
+            if (ev.bt_list !== null && ev.bt_list !== undefined) {
+                scannedBtList = ev.bt_list;
+            }
+            break;
+
+        case "monitor":
+            if (ev.name) monitorName = ev.name;
+            if (ev.resolution) monitorResolution = ev.resolution;
+            if (ev.refresh) monitorRefresh = ev.refresh;
+            if (typeof ev.scale === "number") monitorScale = ev.scale;
+            break;
+
+        case "media":
+            mediaPlayers = ev.players || [];
+            mediaAppCounts = ev.app_counts || ({});
+            mediaPlayingCount = ev.playing_count || 0;
+            mediaUpdated();
+            break;
+
+        case "lyrics":
+            lyricsReceived(ev);
+            break;
+
+        case "weather":
+            weatherData = ev;
+            weatherReceived(ev);
+            break;
+
+        case "wall_folders":
+            wallFoldersReceived(ev);
+            break;
+
+        case "wall_images":
+            wallImagesReceived(ev);
+            break;
+        }
+    }
+
+    // ---------------------------------------------------------
+    // PUBLIC ACTION API (ZERO SHELL FORKS FROM QML)
+    // ---------------------------------------------------------
     function adjustVolume(deltaPercent) {
         lastVolumeAdjustTime = Date.now();
         let target = Math.max(0, Math.min(maxVolumeLevel, volumeLevel + deltaPercent));
         volumeLevel = target;
-        let fraction = (target / 100.0).toFixed(2);
-        let maxLimitFraction = (maxVolumeLevel / 100.0).toFixed(2);
-
-        volActionProc.command = [
-            "sh", "-c",
-            "export LC_ALL=C; wpctl set-volume -l " + maxLimitFraction + " @DEFAULT_AUDIO_SINK@ " + fraction
-        ];
-        volActionProc.running = true;
-        volumeSyncTimer.restart();
+        sendCmd({ cmd: "set_volume", value: target, max: maxVolumeLevel });
     }
 
     function toggleMute() {
         lastVolumeAdjustTime = Date.now();
-        volActionProc.command = ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"];
-        volActionProc.running = true;
-        volumeSyncTimer.restart();
+        isMuted = !isMuted;
+        sendCmd({ cmd: "toggle_mute" });
     }
 
     function adjustBrightness(deltaPercent) {
-        let op = deltaPercent >= 0 ? "+" : "-";
-        let step = Math.abs(deltaPercent);
-        brightActionProc.command = ["brightnessctl", "set", step + "%" + op];
-        brightActionProc.running = true;
+        let target = Math.max(1, Math.min(100, brightnessLevel + deltaPercent));
+        brightnessLevel = target;
+        sendCmd({ cmd: "adjust_brightness", delta: deltaPercent });
     }
 
     function setBrightness(target) {
-        brightnessLevel = target;
-        brightActionProc.exec(["brightnessctl", "set", target + "%"]);
+        let clamped = Math.max(1, Math.min(100, Math.round(target)));
+        brightnessLevel = clamped;
+        sendCmd({ cmd: "set_brightness", value: clamped });
     }
 
     function setPowerProfile(profile) {
         powerProfile = profile;
-        shellActionProc.exec(["powerprofilesctl", "set", profile]);
+        sendCmd({ cmd: "set_power_profile", profile: profile });
     }
 
     function toggleIdleInhibitor() {
         idleInhibited = !idleInhibited;
-        if (idleInhibited) {
-            shellActionProc.exec(["sh", "-c", "hypridle_pid=$(pidof hypridle); if [ -n \"$hypridle_pid\" ]; then killall -STOP hypridle; fi"]);
-        } else {
-            shellActionProc.exec(["sh", "-c", "killall -CONT hypridle 2>/dev/null"]);
-        }
+        sendCmd({ cmd: "toggle_idle_inhibitor", enabled: idleInhibited });
     }
 
     function toggleBatterySaver() {
         batterySaverActive = !batterySaverActive;
-        if (batterySaverActive) {
-            shellActionProc.exec(["sh", "-c", "hyprctl keyword decoration:blur:enabled 0; hyprctl keyword animations:enabled 0"]);
-            setPowerProfile("power-saver");
-        } else {
-            shellActionProc.exec(["sh", "-c", "hyprctl reload"]);
-            setPowerProfile("balanced");
-        }
+        powerProfile = batterySaverActive ? "power-saver" : "balanced";
+        sendCmd({ cmd: "toggle_battery_saver", enabled: batterySaverActive });
     }
 
     function toggleWifiPower() {
         wifiEnabled = !wifiEnabled;
-        wifiToggleProc.command = ["nmcli", "radio", "wifi", wifiEnabled ? "on" : "off"];
-        wifiToggleProc.running = true;
-        scanNetworkProc.running = true;
-        sysProc.running = true;
+        sendCmd({ cmd: "toggle_wifi", enabled: wifiEnabled });
     }
 
     function toggleBtPower() {
         let nextState = !btEnabled;
         btEnabled = nextState;
-        let cmd = nextState
-            ? "rfkill unblock bluetooth 2>/dev/null; bluetoothctl power on"
-            : "bluetoothctl power off";
-
-        btToggleProc.command = ["sh", "-c", cmd];
-        btToggleProc.running = true;
-
+        sendCmd({ cmd: "toggle_bt", enabled: nextState });
         if (nextState) {
             triggerNetworkScan();
         }
-        sysProc.running = true;
     }
 
     function connectWifi(ssid) {
-        shellActionProc.exec(["nmcli", "dev", "wifi", "connect", ssid]);
-        sysProc.running = true;
+        sendCmd({ cmd: "connect_wifi", ssid: ssid });
     }
 
     function connectBt(mac) {
-        shellActionProc.exec(["sh", "-c", "bluetoothctl pair " + mac + " 2>/dev/null; bluetoothctl trust " + mac + " 2>/dev/null; bluetoothctl connect " + mac]);
-        sysProc.running = true;
-        scanNetworkProc.running = true;
+        sendCmd({ cmd: "connect_bt", mac: mac });
     }
 
     function disconnectBt(mac) {
-        shellActionProc.exec(["bluetoothctl", "disconnect", mac]);
-        sysProc.running = true;
-        scanNetworkProc.running = true;
-    }
-
-    function triggerNetworkScan() {
-        if (networkTabMode === "bluetooth" && btEnabled) {
-            btScanActionProc.command = ["sh", "-c", "bluetoothctl --timeout 5 scan on 2>/dev/null"];
-            btScanActionProc.running = true;
-        }
-        scanNetworkProc.running = true;
+        sendCmd({ cmd: "disconnect_bt", mac: mac });
     }
 
     function unpairBt(mac) {
-        shellActionProc.exec(["bluetoothctl", "remove", mac]);
-        sysProc.running = true;
-        scanNetworkProc.running = true;
+        sendCmd({ cmd: "unpair_bt", mac: mac });
+    }
+
+    function triggerNetworkScan() {
+        sendCmd({ cmd: "scan_network", mode: networkTabMode || "wifi" });
     }
 
     function triggerSysPoll() {
-        sysProc.running = true;
+        sendCmd({ cmd: "poll_system" });
     }
 
     function copyToClipboard(text) {
-        shellActionProc.exec(["sh", "-c", "echo -n '" + text + "' | wl-copy 2>/dev/null || echo -n '" + text + "' | xclip -sel clip 2>/dev/null"]);
+        sendCmd({ cmd: "copy_clipboard", text: text });
     }
 
-    // ---------------------------------------------------------
-    // BACKGROUND MONITORS & POLLERS
-    // ---------------------------------------------------------
-    Process {
-        id: audioEventMonitor
-        running: true
-        command: ["sh", "-c", "pactl subscribe 2>/dev/null | grep --line-buffered \"change\" || while true; do sleep 0.4; echo 'poll'; done"]
-        stdout: SplitParser {
-            onRead: (line) => {
-                if (Date.now() - statusManagerRoot.lastVolumeAdjustTime > 120) {
-                    if (!volQueryProc.running) volQueryProc.running = true;
-                }
-            }
-        }
+    function playSound(filePath, fallbackEvent) {
+        sendCmd({
+            cmd: "play_sound",
+            file: filePath || "",
+            fallback_event: fallbackEvent || "button-toggle-on"
+        });
     }
 
-    Process {
-        id: volQueryProc
-        command: [
-            "sh", "-c",
-            "export LC_ALL=C; " +
-            "raw=$(wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null); " +
-            "v=$(echo \"$raw\" | awk '{print int($2 * 100 + 0.5)}'); " +
-            "m='0'; if echo \"$raw\" | grep -qi '\\[MUTED\\]'; then m='1'; fi; " +
-            "sink=$(wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null | awk -F '\"' '/node.description/ {print $2}' | head -n1); " +
-            "echo \"${v:-0}|$m|${sink:-Default Speaker}\""
-        ]
-        stdout: StdioCollector {
-            onStreamFinished: {
-                if (Date.now() - statusManagerRoot.lastVolumeAdjustTime < 120) return;
-                let out = this.text ? this.text.trim() : "";
-                if (!out) return;
-                let parts = out.split("|");
-                let v = parseInt(parts[0], 10);
-                if (!isNaN(v)) statusManagerRoot.volumeLevel = Math.max(0, Math.min(statusManagerRoot.maxVolumeLevel, v));
-                statusManagerRoot.isMuted = (parts[1] === "1");
-                if (parts[2]) statusManagerRoot.defaultAudioSinkName = parts[2].trim();
-            }
-        }
+    // Hyprland IPC actions
+    function dispatchWorkspace(id) {
+        sendCmd({ cmd: "hypr_workspace", id: id });
     }
 
-    Process {
-        id: queryMixerProc
-        command: [
-            "sh", "-c",
-            "wpctl status 2>/dev/null | awk '/Streams:/,/^$/' | grep -E '[0-9]+\\.' | sed -E 's/^[ *]*([0-9]+)\\.[ ]*([^[]+).*/\\1|\\2/'"
-        ]
-        stdout: StdioCollector {
-            onStreamFinished: {
-                let lines = (this.text || "").trim().split("\n");
-                let arr = [];
-                for (let i = 0; i < lines.length; i++) {
-                    let parts = lines[i].split("|");
-                    if (parts.length >= 2 && parts[0].trim() !== "") {
-                        arr.push({ id: parts[0].trim(), name: parts[1].trim() });
-                    }
-                }
-                statusManagerRoot.audioStreamsList = arr;
-            }
-        }
+    function setMonitorScale(monitor, scale) {
+        monitorScale = scale;
+        sendCmd({ cmd: "hypr_monitor_scale", monitor: monitor, scale: scale });
     }
 
-    Process {
-        id: brightnessFollower
-        running: true
-        command: [
-            "sh", "-c",
-            "BACK=$(ls -d /sys/class/backlight/* 2>/dev/null | head -n1); " +
-            "get_pct() { brightnessctl -m 2>/dev/null | cut -d, -f4 | tr -d '%'; }; " +
-            "get_pct; " +
-            "if [ -n \"$BACK\" ] && command -v inotifywait >/dev/null 2>&1; then " +
-            "  inotifywait -m -q -e modify \"$BACK/actual_brightness\" 2>/dev/null | while read -r _; do get_pct; done; " +
-            "else while true; do get_pct; sleep 0.25; done; fi"
-        ]
-        stdout: SplitParser {
-            onRead: (line) => {
-                let p = parseInt(line.trim(), 10);
-                if (!isNaN(p)) statusManagerRoot.brightnessLevel = p;
-            }
-        }
+    function setNightLight(enabled) {
+        sendCmd({ cmd: "hypr_night_light", enabled: enabled });
     }
 
-    Timer {
-        id: statusPoller
-        interval: 2000
-        running: true
-        repeat: true
-        triggeredOnStart: true
-        onTriggered: {
-            if (!sysProc.running) sysProc.running = true;
-        }
+    function queryMonitor() {
+        sendCmd({ cmd: "hypr_query_monitor" });
     }
 
-    Process {
-        id: sysProc
-        command: [
-            "sh", "-c",
-            "BAT=$(upower -e 2>/dev/null | grep -m1 'battery'); " +
-            "if [ -n \"$BAT\" ]; then " +
-            "  perc=$(upower -i \"$BAT\" | awk '/percentage:/ {print $2}' | tr -d '%'); " +
-            "  state=$(upower -i \"$BAT\" | awk '/state:/ {print $2}'); " +
-            "  time=$(upower -i \"$BAT\" | awk '/time to (empty|full):/ {print $4,$5}'); " +
-            "else " +
-            "  perc=$(cat /sys/class/power_supply/BAT*/capacity 2>/dev/null | head -n1); " +
-            "  state=$(cat /sys/class/power_supply/BAT*/status 2>/dev/null | head -n1); " +
-            "  time=''; " +
-            "fi; " +
-            "w_on=$(nmcli radio wifi 2>/dev/null); " +
-            "w_line=$(nmcli -t -f in-use,ssid,signal,freq,security dev wifi 2>/dev/null | grep -E '^\\*:' | head -n1); " +
-            "w_ip=$(ip -4 addr show up scope global 2>/dev/null | awk '/inet / {print $2}' | cut -d/ -f1 | head -n1); " +
-            "b_powered=$(bluetoothctl show 2>/dev/null | awk '/Powered:/ {print $2}'); " +
-            "b_dev_mac=$(bluetoothctl devices Connected 2>/dev/null | head -n1 | awk '{print $2}'); " +
-            "b_dev_name=$(bluetoothctl devices Connected 2>/dev/null | head -n1 | cut -d' ' -f3-); " +
-            "b_ctrl_mac=$(bluetoothctl show 2>/dev/null | head -n1 | awk '{print $2}'); " +
-            "b_batt=$(bluetoothctl info \"$b_dev_mac\" 2>/dev/null | awk -F '[()]' '/Battery Percentage/ {print $2}'); " +
-            "if [ -z \"$b_batt\" ]; then b_batt=$(upower -e 2>/dev/null | grep -i 'headset\\|headphone\\|bluez' | head -n1 | xargs upower -i 2>/dev/null | awk '/percentage:/ {print $2}' | tr -d '%'); fi; " +
-            "prof=$(powerprofilesctl get 2>/dev/null || echo 'balanced'); " +
-            "echo \"${perc:-100}|${state:-Discharging}|${time:-}|$w_on|$w_line|$w_ip|${b_powered:-no}|$b_dev_mac|$b_dev_name|$b_ctrl_mac|${b_batt:-60}|$prof\""
-        ]
-        stdout: StdioCollector {
-            onStreamFinished: {
-                let out = this.text ? this.text.trim() : "";
-                if (!out) return;
-                let parts = out.split("|");
-                let lvl = parseInt(parts[0], 10);
-                if (!isNaN(lvl)) statusManagerRoot.batteryLevel = Math.max(0, Math.min(100, lvl));
-                let state = (parts[1] || "").toLowerCase().trim();
-                statusManagerRoot.isCharging = (state === "charging" || state === "fully-charged" || state === "pending-charge" || state === "full");
-                statusManagerRoot.statusText = (parts[2] && parts[2].trim() !== "") ? parts[2].trim() : (statusManagerRoot.isCharging ? "Charging" : "On Battery");
-
-                statusManagerRoot.wifiEnabled = ((parts[3] || "").trim().toLowerCase() === "enabled");
-
-                let wParts = (parts[4] || "").split(":");
-                if (wParts.length >= 2 && wParts[0] === "*") {
-                    statusManagerRoot.wifiConnected = true;
-                    statusManagerRoot.wifiSsid = wParts[1] || "Wi-Fi";
-                    statusManagerRoot.wifiSignalPercent = parseInt(wParts[2], 10) || 78;
-                    let freqNum = (wParts[3] || "2412").replace(/MHz/i, "").trim();
-                    statusManagerRoot.wifiFreq = (freqNum.indexOf(".") !== -1) ? freqNum : (freqNum + ".0");
-                    let sec = (wParts[4] && wParts[4].trim() !== "") ? wParts[4].trim() : "WPA2";
-                    statusManagerRoot.wifiSecurity = sec.split(" ")[0];
-                } else {
-                    statusManagerRoot.wifiConnected = false;
-                    statusManagerRoot.wifiSsid = "";
-                    statusManagerRoot.wifiSignalPercent = 0;
-                }
-
-                statusManagerRoot.wifiIp = (parts[5] && parts[5].trim() !== "") ? parts[5].trim() : "127.0.0.1";
-
-                let bPow = (parts[6] || "").toLowerCase().trim();
-                statusManagerRoot.btEnabled = (bPow === "yes");
-
-                let bMac = (parts[7] || "").trim();
-                let bName = (parts[8] || "").trim();
-                let bCtrlMac = (parts[9] || "").trim();
-                let bBatt = parseInt(parts[10], 10);
-
-                if (bMac !== "") {
-                    statusManagerRoot.btConnected = true;
-                    statusManagerRoot.btDeviceMac = bMac;
-                    statusManagerRoot.btDeviceName = (bName !== "") ? bName : bMac;
-                    statusManagerRoot.btBatteryLevel = !isNaN(bBatt) ? bBatt : 60;
-                } else {
-                    statusManagerRoot.btConnected = false;
-                    statusManagerRoot.btDeviceName = "";
-                    statusManagerRoot.btDeviceMac = bCtrlMac !== "" ? bCtrlMac : "No Device";
-                    statusManagerRoot.btBatteryLevel = -1;
-                }
-
-                if (parts[11]) statusManagerRoot.powerProfile = parts[11].trim();
-            }
-        }
+    // Media actions
+    function mediaAction(player, action) {
+        sendCmd({ cmd: "media_action", player: player, action: action });
     }
 
-    Process {
-        id: scanNetworkProc
-        command: [
-            "sh", "-c",
-            "wl=$(nmcli -t -f in-use,ssid,signal,bars,security dev wifi list --rescan yes 2>/dev/null | head -n 14); " +
-            "bl_paired=$(bluetoothctl devices Paired 2>/dev/null); " +
-            "bl_all=$(bluetoothctl devices 2>/dev/null); " +
-            "echo \"$wl%%%$$$%%%${bl_paired}___${bl_all}\""
-        ]
-        stdout: StdioCollector {
-            onStreamFinished: {
-                let text = this.text || "";
-                let halves = text.split("%%%$$$%%%");
-                let wlines = (halves[0] || "").trim().split("\n");
-                let wList = [];
-                for (let i = 0; i < wlines.length; i++) {
-                    let p = wlines[i].split(":");
-                    if (p.length >= 3 && p[1].trim() !== "") {
-                        wList.push({
-                            active: p[0] === "*",
-                            ssid: p[1].trim(),
-                            signal: parseInt(p[2], 10) || 70,
-                            bars: p[3] || "▂▄▆_",
-                            security: p[4] || "WPA2"
-                        });
-                    }
-                }
-                statusManagerRoot.scannedWifiList = wList;
+    function mediaSeek(player, positionSec) {
+        sendCmd({ cmd: "media_seek", player: player, position: positionSec });
+    }
 
-                let btPayload = halves[1] || "";
-                let btParts = btPayload.split("___");
-                let pairedLines = (btParts[0] || "").trim().split("\n");
-                let pairedMacs = {};
-                for (let pIdx = 0; pIdx < pairedLines.length; pIdx++) {
-                    let pp = pairedLines[pIdx].trim().split(" ");
-                    if (pp.length >= 2 && pp[0] === "Device") {
-                        pairedMacs[pp[1]] = true;
-                    }
-                }
+    function mediaRefresh() {
+        sendCmd({ cmd: "media_refresh" });
+    }
 
-                let blines = ((btParts[0] || "") + "\n" + (btParts[1] || "")).trim().split("\n");
-                let bList = [];
-                let seen = {};
+    // Lyrics & Weather
+    function fetchLyrics(title, artist) {
+        sendCmd({ cmd: "fetch_lyrics", title: title || "", artist: artist || "" });
+    }
 
-                for (let j = 0; j < blines.length; j++) {
-                    let line = blines[j].trim();
-                    if (!line) continue;
-                    let bp = line.split(" ");
-                    if (bp.length >= 3 && bp[0] === "Device") {
-                        let mac = bp[1];
-                        if (seen[mac]) continue;
-                        seen[mac] = true;
-                        let name = line.substring(line.indexOf(bp[2])).trim();
-                        if (name === mac.replace(/:/g, "-")) continue;
-                        bList.push({
-                            mac: mac,
-                            name: name || mac,
-                            paired: !!pairedMacs[mac],
-                            active: (mac === statusManagerRoot.btDeviceMac && statusManagerRoot.btConnected)
-                        });
-                    }
-                }
-                statusManagerRoot.scannedBtList = bList;
-            }
-        }
+    function fetchWeather(force) {
+        sendCmd({ cmd: "fetch_weather", force: !!force });
+    }
+
+    // Wallpapers
+    function scanWallFolders(dir) {
+        sendCmd({ cmd: "wall_scan_folders", dir: dir || "~/Pictures/Wall/walls" });
+    }
+
+    function scanWallImages(folder) {
+        sendCmd({ cmd: "wall_scan_images", folder: folder || "" });
+    }
+
+    function applyWallpaper(path) {
+        sendCmd({ cmd: "wall_apply", path: path || "" });
     }
 }

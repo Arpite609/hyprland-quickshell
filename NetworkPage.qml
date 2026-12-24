@@ -157,7 +157,7 @@ Item {
         Shape {
             anchors.fill: parent
             z: 2
-            layer.enabled: true
+            layer.enabled: networkPageRoot.visible
             layer.samples: 4
 
             // --- Wire 1: Top Badge (Scan) ---

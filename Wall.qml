@@ -1,8 +1,6 @@
 import QtQuick
 import QtQuick.Layouts
 import Qt5Compat.GraphicalEffects
-import Quickshell
-import Quickshell.Io
 
 FocusScope {
     id: wallPickerRoot
@@ -10,6 +8,7 @@ FocusScope {
     focus: true
     clip: false
 
+    property var backend: (typeof statusManager !== "undefined") ? statusManager : null
     property string wallpaperDir: "~/Pictures/Wall/walls"
     property bool isInitialized: false
 
@@ -22,8 +21,8 @@ FocusScope {
     // ---------------------------------------------------------
     property real scrollPos: 0.0
     property real targetPos: 0.0
-    property int activeIndex: wallpaperListModel.count > 0 
-        ? ((Math.round(scrollPos) % wallpaperListModel.count) + wallpaperListModel.count) % wallpaperListModel.count 
+    property int activeIndex: wallpaperListModel.count > 0
+        ? ((Math.round(scrollPos) % wallpaperListModel.count) + wallpaperListModel.count) % wallpaperListModel.count
         : 0
 
     // ---------------------------------------------------------
@@ -31,155 +30,115 @@ FocusScope {
     // ---------------------------------------------------------
     property real folderScrollPos: 0.0
     property real folderTargetPos: 0.0
-    property int activeFolderIndex: folderListModel.count > 0 
-        ? ((Math.round(folderScrollPos) % folderListModel.count) + folderListModel.count) % folderListModel.count 
+    property int activeFolderIndex: folderListModel.count > 0
+        ? ((Math.round(folderScrollPos) % folderListModel.count) + folderListModel.count) % folderListModel.count
         : 0
 
-    ListModel {
-        id: folderListModel
-    }
+    readonly property bool needsSpringTick:
+        Math.abs(targetPos - scrollPos) > 0.0005 || Math.abs(folderTargetPos - folderScrollPos) > 0.0005
 
-    ListModel {
-        id: wallpaperListModel
+    ListModel { id: folderListModel }
+    ListModel { id: wallpaperListModel }
+
+    function ensureLoaded() {
+        if (!isInitialized && backend && backend.scanWallFolders) {
+            isInitialized = true;
+            backend.scanWallFolders(wallpaperDir);
+        }
     }
 
     onVisibleChanged: {
         if (visible) {
+            ensureLoaded();
             wallPickerRoot.forceActiveFocus();
         }
     }
 
-    // Direct wallpaper apply process
-    Process {
-        id: applyWallpaperProc
+    Component.onCompleted: {
+        if (visible) ensureLoaded();
     }
 
     function applyWallpaper(filePath) {
-        if (!filePath) return;
-        applyWallpaperProc.exec(["awww", "img", filePath, "--transition-type", "grow", "--transition-pos", "top", "--transition-fps", "60"]);
+        if (!filePath || !backend || !backend.applyWallpaper) return;
+        backend.applyWallpaper(filePath);
     }
 
-    // ---------------------------------------------------------
-    // 1. FOLDER DISCOVERY LOADER
-    // ---------------------------------------------------------
-    Process {
-        id: folderLoader
-        running: true
-        command: [
-            "bash", "-c",
-            "DIR=" + wallPickerRoot.wallpaperDir + "; [ ! -d \"$DIR\" ] && DIR=~/Pictures; " +
-            "find \"$DIR\" -mindepth 1 -maxdepth 1 -type d | sort"
-        ]
-
-        stdout: SplitParser {
-            splitMarker: "\n"
-            onRead: (line) => {
-                let p = line.trim();
-                if (p.length > 0) {
-                    let name = p.substring(p.lastIndexOf("/") + 1);
-                    folderListModel.append({ "path": p, "name": name, "preview": "" });
-                }
-            }
-        }
-
-        onExited: {
-            if (folderListModel.count === 0) {
-                // If no subfolders exist, fallback directly to flat wallpaper loading
-                wallPickerRoot.loadWallpapers(wallPickerRoot.wallpaperDir);
-            } else {
-                let mid = Math.floor(folderListModel.count / 2);
-                wallPickerRoot.folderScrollPos = mid;
-                wallPickerRoot.folderTargetPos = mid;
-                wallPickerRoot.forceActiveFocus();
-
-                // Fetch 1 preview thumbnail per folder
-                for (let i = 0; i < folderListModel.count; i++) {
-                    wallPickerRoot.fetchFolderThumbnail(i, folderListModel.get(i).path);
-                }
-            }
-        }
-    }
-
-    function fetchFolderThumbnail(idx, dirPath) {
-        let proc = Qt.createQmlObject('import Quickshell.Io; Process {}', wallPickerRoot);
-        proc.command = [
-            "bash", "-c",
-            "find \"" + dirPath + "\" -maxdepth 1 -type f \\( -iname \"*.png\" -o -iname \"*.jpg\" -o -iname \"*.jpeg\" -o -iname \"*.webp\" \\) | head -n 1"
-        ];
-        proc.stdout = Qt.createQmlObject('import Quickshell.Io; SplitParser { splitMarker: "\\n" }', proc);
-        proc.stdout.onRead.connect((thumb) => {
-            let t = thumb.trim();
-            if (t.length > 0 && idx < folderListModel.count) {
-                folderListModel.setProperty(idx, "preview", t);
-            }
-        });
-        proc.running = true;
-    }
-
-    // ---------------------------------------------------------
-    // 2. WALLPAPERS SCANNER (Within selected folder)
-    // ---------------------------------------------------------
     function loadWallpapers(folderPath) {
         wallpaperListModel.clear();
         wallPickerRoot.selectedFolder = folderPath;
         wallPickerRoot.scrollPos = 0;
         wallPickerRoot.targetPos = 0;
-
-        imageLoader.command = [
-            "bash", "-c",
-            "find \"" + folderPath + "\" -maxdepth 1 -type f \\( -iname \"*.png\" -o -iname \"*.jpg\" -o -iname \"*.jpeg\" -o -iname \"*.webp\" \\) | sort"
-        ];
-        imageLoader.running = true;
+        if (backend && backend.scanWallImages) {
+            backend.scanWallImages(folderPath);
+        }
     }
 
-    Process {
-        id: imageLoader
-        running: false
-        stdout: SplitParser {
-            splitMarker: "\n"
-            onRead: (line) => {
-                let p = line.trim();
-                if (p.length > 0) {
-                    wallpaperListModel.append({ "path": p });
-                }
+    // ---------------------------------------------------------
+    // RUST FILESYSTEM SCANNER EVENTS (ZERO SHELL FORKS, ZERO LEAKS)
+    // ---------------------------------------------------------
+    Connections {
+        target: wallPickerRoot.backend
+        function onWallFoldersReceived(payload) {
+            if (!payload) return;
+            folderListModel.clear();
+            let list = payload.folders || [];
+            if (list.length === 0) {
+                wallPickerRoot.loadWallpapers(payload.base_dir || wallPickerRoot.wallpaperDir);
+                return;
             }
+            for (let i = 0; i < list.length; i++) {
+                folderListModel.append({
+                    "path": list[i].path,
+                    "name": list[i].name,
+                    "preview": list[i].preview || ""
+                });
+            }
+            let mid = Math.floor(folderListModel.count / 2);
+            wallPickerRoot.folderScrollPos = mid;
+            wallPickerRoot.folderTargetPos = mid;
+            if (wallPickerRoot.visible) wallPickerRoot.forceActiveFocus();
         }
 
-        onExited: {
+        function onWallImagesReceived(payload) {
+            if (!payload) return;
+            wallpaperListModel.clear();
+            let imgs = payload.images || [];
+            for (let i = 0; i < imgs.length; i++) {
+                wallpaperListModel.append({ "path": imgs[i] });
+            }
             if (wallpaperListModel.count > 0) {
                 let mid = Math.floor(wallpaperListModel.count / 2);
                 wallPickerRoot.scrollPos = mid;
                 wallPickerRoot.targetPos = mid;
                 wallPickerRoot.viewState = "wallpapers";
-                wallPickerRoot.forceActiveFocus();
+                if (wallPickerRoot.visible) wallPickerRoot.forceActiveFocus();
             }
         }
     }
 
     // ---------------------------------------------------------
-    // 60 FPS FLUID DYNAMICS (Critically-damped spring physics)
+    // SELF-STOPPING 60 FPS SPRING PHYSICS (0% CPU WHEN SETTLED OR HIDDEN)
     // ---------------------------------------------------------
     FrameAnimation {
-        running: true
+        running: wallPickerRoot.visible && wallPickerRoot.needsSpringTick
         onTriggered: {
-            // Spring for wallpapers view
             let diff = wallPickerRoot.targetPos - wallPickerRoot.scrollPos;
-            if (Math.abs(diff) > 0.0002) {
+            if (Math.abs(diff) > 0.0005) {
                 wallPickerRoot.scrollPos += diff * 0.16;
             } else {
                 wallPickerRoot.scrollPos = wallPickerRoot.targetPos;
             }
-            // Spring for folders view
             let fDiff = wallPickerRoot.folderTargetPos - wallPickerRoot.folderScrollPos;
-            if (Math.abs(fDiff) > 0.0002) {
+            if (Math.abs(fDiff) > 0.0005) {
                 wallPickerRoot.folderScrollPos += fDiff * 0.16;
             } else {
                 wallPickerRoot.folderScrollPos = wallPickerRoot.folderTargetPos;
             }
         }
     }
+
     // ---------------------------------------------------------
-    // KEYBOARD NAVIGATION (Level-aware)
+    // KEYBOARD NAVIGATION
     // ---------------------------------------------------------
     Keys.onLeftPressed: (event) => {
         if (wallPickerRoot.viewState === "folders") {
@@ -218,13 +177,6 @@ FocusScope {
             event.accepted = true;
         }
     }
-
-    // Keys.onEscapePressed: (event) => {
-    //     if (wallPickerRoot.viewState === "wallpapers" && folderListModel.count > 0) {
-    //         wallPickerRoot.viewState = "folders";
-    //         event.accepted = true;
-    //     }
-    // }
 
     // ---------------------------------------------------------
     // TOP NAVIGATION BREADCRUMB
@@ -338,17 +290,18 @@ FocusScope {
                         border.width: folderCardRoot.isHero ? 2 : 1
                         clip: true
 
-                        // Folder thumbnail background
+                        // Bounded sourceSize prevents decoding full 4K wallpapers into RAM!
                         Image {
                             anchors.fill: parent
-                            source: model.preview ? ("file://" + model.preview) : ""
+                            source: (folderCardRoot.isVisibleSlot && model.preview) ? ("file://" + model.preview) : ""
                             fillMode: Image.PreserveAspectCrop
                             opacity: folderCardRoot.isHero ? 0.45 : 0.25
                             asynchronous: true
                             cache: true
+                            sourceSize.width: 350
+                            sourceSize.height: 300
                         }
 
-                        // Gradient protection overlay
                         Rectangle {
                             anchors.fill: parent
                             gradient: Gradient {
@@ -357,7 +310,6 @@ FocusScope {
                             }
                         }
 
-                        // Folder title content
                         Column {
                             anchors.centerIn: parent
                             spacing: 6
@@ -467,13 +419,13 @@ FocusScope {
                     Image {
                         id: imgSource
                         anchors.fill: parent
-                        source: "file://" + model.path
+                        source: (cardRoot.isVisibleSlot && wallPickerRoot.visible) ? ("file://" + model.path) : ""
                         fillMode: Image.PreserveAspectCrop
                         visible: false
                         asynchronous: true
                         cache: true
-                        sourceSize.width: 360
-                        sourceSize.height: 340
+                        sourceSize.width: 330
+                        sourceSize.height: 300
                     }
 
                     Rectangle {
@@ -488,6 +440,7 @@ FocusScope {
                         anchors.fill: parent
                         source: imgSource
                         maskSource: imgMask
+                        visible: cardRoot.isVisibleSlot && wallPickerRoot.visible
                     }
 
                     Rectangle {

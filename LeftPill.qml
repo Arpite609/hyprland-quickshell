@@ -1,12 +1,12 @@
 import QtQuick
 import QtQuick.Layouts
 import Quickshell
-import Quickshell.Io
 import Quickshell.Hyprland
 
 Item {
     id: leftPill
 
+    property var backend: (typeof statusManager !== "undefined") ? statusManager : null
     property bool autoHideMode: false
     property bool isHoverRevealed: false
     property bool isExpanded: activeCard !== "none"
@@ -25,7 +25,7 @@ Item {
     implicitHeight: pillHeight + (isExpanded ? eventCard.height + 10 : 0)
 
     // -------------------------------------------------------------
-    // HYPRLAND WORKSPACE ENGINE
+    // HYPRLAND WORKSPACE ENGINE (DIRECT RUST UNIX SOCKET IPC)
     // -------------------------------------------------------------
     readonly property var workspacesList: [1, 2, 3, 4, 5]
 
@@ -47,68 +47,30 @@ Item {
         }
     }
 
-    // Workaround for Quickshell Process reuse bug: Pool of processes to execute synchronously
-    Process { id: p1 }
-    Process { id: p2 }
-    Process { id: p3 }
-    property int procTurn: 0
-
     function changeWorkspace(target) {
         let n = parseInt(target, 10);
         if (isNaN(n) || n < 1 || n > 5) return;
 
         leftPill.currentWsId = n;
 
-        // 1. Quickshell native dispatcher
+        // Instant zero-fork dispatch over Hyprland's native Unix socket via Rust backend
+        if (backend && backend.dispatchWorkspace) {
+            backend.dispatchWorkspace(n);
+            return;
+        }
         try {
-            Hyprland.dispatch("workspace", n.toString());
-        } catch(e1) {
-            try {
-                Hyprland.dispatch("workspace " + n);
-            } catch(e2) {}
-        }
-
-        // 2. Direct alternating processes execution (avoids Process reuse dropouts)
-        let procs = [p1, p2, p3];
-        let p = procs[procTurn % procs.length];
-        procTurn++;
-        
-        p.command = ["hyprctl", "dispatch", "workspace", n.toString()];
-        p.running = true;
+            Hyprland.dispatch("workspace " + n);
+        } catch(e) {}
     }
 
     // -------------------------------------------------------------
-    // DISPLAY METRICS
+    // DISPLAY METRICS (FED BY RUST HYPRLAND .socket2.sock WATCHER)
     // -------------------------------------------------------------
-    property string currentMonitorName: Hyprland.focusedMonitor ? Hyprland.focusedMonitor.name : "eDP-1"
-    property string currentResolution: "1920x1080"
-    property string currentRefresh: "60Hz"
-    property real displayScale: 1.0
+    readonly property string currentMonitorName: backend ? backend.monitorName : (Hyprland.focusedMonitor ? Hyprland.focusedMonitor.name : "eDP-1")
+    readonly property string currentResolution: backend ? backend.monitorResolution : "1920x1080"
+    readonly property string currentRefresh: backend ? backend.monitorRefresh : "60Hz"
+    readonly property real displayScale: backend ? backend.monitorScale : 1.0
     property bool nightLightEnabled: false
-
-    Process {
-        id: monitorQueryProc
-        running: true
-        command: ["sh", "-c", "hyprctl monitors -j 2>/dev/null"]
-        stdout: StdioCollector {
-            onStreamFinished: {
-                try {
-                    let data = JSON.parse(this.text);
-                    if (data && data.length > 0) {
-                        let focused = data.find(m => m.focused) || data[0];
-                        leftPill.currentMonitorName = focused.name;
-                        leftPill.currentResolution = focused.width + "x" + focused.height;
-                        leftPill.currentRefresh = Math.round(focused.refreshRate) + "Hz";
-                        leftPill.displayScale = focused.scale;
-                    }
-                } catch(e) {}
-            }
-        }
-    }
-
-    Process {
-        id: genericCmd
-    }
 
     // -------------------------------------------------------------
     // MAIN SURFACE
@@ -257,7 +219,6 @@ Item {
                                 return false;
                             }
 
-                            // Dot representation
                             Rectangle {
                                 anchors.centerIn: parent
                                 width: slotItem.isSelected ? 0 : (slotItem.isOccupied ? 8 : 6)
@@ -270,15 +231,12 @@ Item {
                                 Behavior on width { NumberAnimation { duration: 160 } }
                             }
 
-                            // Explicit Mouse Target for Immediate Clicks
                             MouseArea {
                                 anchors.fill: parent
                                 cursorShape: Qt.PointingHandCursor
                                 acceptedButtons: Qt.LeftButton
                                 z: 12
-                                onClicked: {
-                                    leftPill.changeWorkspace(slotItem.modelData);
-                                }
+                                onClicked: leftPill.changeWorkspace(slotItem.modelData)
                             }
                         }
                     }
@@ -342,6 +300,7 @@ Item {
         color: "#000000"
         clip: true
         opacity: leftPill.isExpanded ? 1.0 : 0.0
+        visible: height > 1
         z: 10
 
         Behavior on width { NumberAnimation { duration: 260; easing.type: Easing.OutCubic } }
@@ -398,22 +357,22 @@ Item {
                             implicitWidth: 64
                             implicitHeight: 28
                             radius: 6
-                            color: leftPill.displayScale === modelData ? "#7aa2f7" : "#1a1b26"
+                            color: Math.abs(leftPill.displayScale - modelData) < 0.02 ? "#7aa2f7" : "#1a1b26"
 
                             Text {
                                 anchors.centerIn: parent
                                 text: Math.round(modelData * 100) + "%"
                                 font.pixelSize: 10
                                 font.weight: Font.Bold
-                                color: leftPill.displayScale === modelData ? "#15161e" : "#c0caf5"
+                                color: Math.abs(leftPill.displayScale - modelData) < 0.02 ? "#15161e" : "#c0caf5"
                             }
                             MouseArea {
                                 anchors.fill: parent
                                 cursorShape: Qt.PointingHandCursor
                                 onClicked: {
-                                    leftPill.displayScale = parent.modelData;
-                                    genericCmd.command = ["hyprctl", "keyword", "monitor", leftPill.currentMonitorName + ",preferred,auto," + parent.modelData];
-                                    genericCmd.running = true;
+                                    if (leftPill.backend) {
+                                        leftPill.backend.setMonitorScale(leftPill.currentMonitorName, parent.modelData);
+                                    }
                                 }
                             }
                         }
@@ -452,11 +411,9 @@ Item {
                         cursorShape: Qt.PointingHandCursor
                         onClicked: {
                             leftPill.nightLightEnabled = !leftPill.nightLightEnabled;
-                            let cmd = leftPill.nightLightEnabled
-                                ? "hyprshade on blue-light-filter 2>/dev/null || gammastep -O 4200 &"
-                                : "hyprshade off 2>/dev/null || pkill -9 gammastep 2>/dev/null";
-                            genericCmd.command = ["sh", "-c", cmd];
-                            genericCmd.running = true;
+                            if (leftPill.backend) {
+                                leftPill.backend.setNightLight(leftPill.nightLightEnabled);
+                            }
                         }
                     }
                 }
@@ -471,7 +428,7 @@ Item {
                         anchors.centerIn: parent
                         spacing: 8
                         Text {
-                            text: "󱤪"
+                            text: "󰑓"
                             font.pixelSize: 14
                             color: "#bb9af7"
                         }
@@ -487,8 +444,7 @@ Item {
                         anchors.fill: parent
                         cursorShape: Qt.PointingHandCursor
                         onClicked: {
-                            if (monitorQueryProc.running) monitorQueryProc.running = false;
-                            monitorQueryProc.running = true;
+                            if (leftPill.backend) leftPill.backend.queryMonitor();
                         }
                     }
                 }

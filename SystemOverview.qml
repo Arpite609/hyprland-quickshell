@@ -1,8 +1,6 @@
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Shapes
-import Quickshell
-import Quickshell.Io
 
 Item {
     id: overviewRoot
@@ -15,15 +13,26 @@ Item {
     property string timeStr: Qt.formatDateTime(currentTime, "hh:mm:ss")
     property string fullDateStr: Qt.formatDateTime(currentTime, "dddd, MMMM dd")
 
+    property var backend: (typeof statusManager !== "undefined") ? statusManager : null
+
+    function updateClockNow() {
+        overviewRoot.currentTime = new Date();
+        overviewRoot.timeStr = Qt.formatDateTime(overviewRoot.currentTime, "hh:mm:ss");
+        overviewRoot.fullDateStr = Qt.formatDateTime(overviewRoot.currentTime, "dddd, MMMM dd");
+    }
+
+    onVisibleChanged: {
+        if (visible) {
+            updateClockNow();
+            if (backend && backend.fetchWeather) backend.fetchWeather(false);
+        }
+    }
+
     Timer {
         interval: 1000
-        running: true
+        running: overviewRoot.visible
         repeat: true
-        onTriggered: {
-            overviewRoot.currentTime = new Date();
-            overviewRoot.timeStr = Qt.formatDateTime(overviewRoot.currentTime, "hh:mm:ss");
-            overviewRoot.fullDateStr = Qt.formatDateTime(overviewRoot.currentTime, "dddd, MMMM dd");
-        }
+        onTriggered: overviewRoot.updateClockNow()
     }
 
     // ---------------------------------------------------------
@@ -148,77 +157,26 @@ Item {
         return useImperial ? ((c * 9/5 + 32).toFixed(1) + "°") : (c.toFixed(1) + "°");
     }
 
-    Process {
-        id: weatherFetcher
-        running: true
-        command: ["curl", "-s", "wttr.in/?format=j1"]
-        stdout: StdioCollector {
-            onStreamFinished: {
-                if (!this.text || this.text.trim() === "") return;
-                try {
-                    let data = JSON.parse(this.text);
-                    if (data.nearest_area && data.nearest_area[0] && data.nearest_area[0].areaName) {
-                        overviewRoot.city = data.nearest_area[0].areaName[0].value;
-                    }
-                    if (data.current_condition && data.current_condition.length > 0) {
-                        let cur = data.current_condition[0];
-                        overviewRoot.baseTempC = parseFloat(cur.temp_C) || 19.3;
-                        overviewRoot.baseFeelsC = parseFloat(cur.FeelsLikeC) || 16.7;
-                        overviewRoot.baseHumidity = parseInt(cur.humidity, 10) || 73;
-                        overviewRoot.baseWindKmh = parseFloat(cur.windspeedKmph) || 20.0;
-                        overviewRoot.baseCondition = cur.weatherDesc[0].value || "Cloudy";
-                    }
+    function applyWeatherPayload(ev) {
+        if (!ev) return;
+        if (ev.city) overviewRoot.city = ev.city;
+        if (typeof ev.temp_c === "number") overviewRoot.baseTempC = ev.temp_c;
+        if (typeof ev.feels_c === "number") overviewRoot.baseFeelsC = ev.feels_c;
+        if (typeof ev.humidity === "number") overviewRoot.baseHumidity = ev.humidity;
+        if (typeof ev.wind_kmh === "number") overviewRoot.baseWindKmh = ev.wind_kmh;
+        if (ev.condition) overviewRoot.baseCondition = ev.condition;
+        if (ev.forecasts && ev.forecasts.length > 0) overviewRoot.futureForecasts = ev.forecasts;
+    }
 
-                    if (data.weather && data.weather.length > 0) {
-                        let fList = [];
-                        for (let d = 0; d < Math.min(3, data.weather.length); d++) {
-                            let dayObj = data.weather[d];
-                            let dateParts = dayObj.date.split("-");
-                            let dateInst = new Date(parseInt(dateParts[0]), parseInt(dateParts[1]) - 1, parseInt(dateParts[2]));
-                            let dayName = Qt.formatDateTime(dateInst, "dddd").toUpperCase();
-
-                            let maxT = parseFloat(dayObj.maxtempC) || overviewRoot.baseTempC;
-                            let condT = dayObj.hourly[4] ? dayObj.hourly[4].weatherDesc[0].value : "Clear";
-                            let windK = dayObj.hourly[4] ? parseFloat(dayObj.hourly[4].windspeedKmph) : 15.0;
-                            let humV = dayObj.hourly[4] ? parseInt(dayObj.hourly[4].humidity, 10) : 65;
-                            let rProb = dayObj.hourly[4] ? parseInt(dayObj.hourly[4].chanceofrain, 10) : 0;
-                            let feeC = dayObj.hourly[4] ? parseFloat(dayObj.hourly[4].FeelsLikeC) : maxT;
-
-                            let intervals = [];
-                            let times = ["00:00", "03:00", "06:00", "09:00", "12:00", "15:00", "18:00", "21:00"];
-                            for (let h = 0; h < 8; h++) {
-                                let slice = dayObj.hourly[h] || dayObj.hourly[0];
-                                intervals.push({
-                                    time: times[h],
-                                    tempC: parseFloat(slice.tempC) || maxT,
-                                    icon: overviewRoot.weatherCodeToIcon(slice.weatherDesc[0].value || "Clear"),
-                                    deg: h * 45
-                                });
-                            }
-
-                            fList.push({
-                                dayName: dayName,
-                                condition: condT,
-                                tempC: maxT,
-                                windKmh: windK,
-                                humidity: humV,
-                                rainProb: rProb,
-                                feelsC: feeC,
-                                intervals: intervals
-                            });
-                        }
-                        overviewRoot.futureForecasts = fList;
-                    }
-                } catch(e) {}
-            }
+    Connections {
+        target: overviewRoot.backend
+        function onWeatherReceived(ev) {
+            overviewRoot.applyWeatherPayload(ev);
         }
     }
 
-    Timer {
-        interval: 600000
-        running: true
-        repeat: true
-        onTriggered: weatherFetcher.running = true
+    Component.onCompleted: {
+        if (backend && backend.weatherData) applyWeatherPayload(backend.weatherData);
     }
 
     // ---------------------------------------------------------
@@ -230,7 +188,7 @@ Item {
         to: Math.PI * 2
         duration: 90000
         loops: Animation.Infinite
-        running: true
+        running: overviewRoot.visible
     }
 
     // Spin surge
@@ -577,7 +535,7 @@ Item {
             // Tilted Dotted Ellipse Track with Dynamic Squeeze Scaling
             Shape {
                 anchors.fill: parent
-                layer.enabled: true
+                layer.enabled: overviewRoot.visible
                 layer.samples: 4
 
                 ShapePath {
