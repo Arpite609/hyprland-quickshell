@@ -1,0 +1,14 @@
+/home/arpite/.config/quickshell/backend/target/release/build/serde/69af18a4e417c961/out/serde-69af18a4e417c961.d: /home/arpite/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/lib.rs /home/arpite/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/integer128.rs /home/arpite/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/mod.rs /home/arpite/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/de.rs /home/arpite/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/ser.rs /home/arpite/.config/quickshell/backend/target/release/build/serde/20d21ffd86903264/out/private.rs
+
+/home/arpite/.config/quickshell/backend/target/release/build/serde/69af18a4e417c961/out/libserde-69af18a4e417c961.rlib: /home/arpite/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/lib.rs /home/arpite/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/integer128.rs /home/arpite/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/mod.rs /home/arpite/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/de.rs /home/arpite/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/ser.rs /home/arpite/.config/quickshell/backend/target/release/build/serde/20d21ffd86903264/out/private.rs
+
+/home/arpite/.config/quickshell/backend/target/release/build/serde/69af18a4e417c961/out/libserde-69af18a4e417c961.rmeta: /home/arpite/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/lib.rs /home/arpite/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/integer128.rs /home/arpite/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/mod.rs /home/arpite/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/de.rs /home/arpite/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/ser.rs /home/arpite/.config/quickshell/backend/target/release/build/serde/20d21ffd86903264/out/private.rs
+
+/home/arpite/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/lib.rs:
+/home/arpite/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/integer128.rs:
+/home/arpite/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/mod.rs:
+/home/arpite/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/de.rs:
+/home/arpite/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/ser.rs:
+/home/arpite/.config/quickshell/backend/target/release/build/serde/20d21ffd86903264/out/private.rs:
+
+# env-dep:OUT_DIR=/home/arpite/.config/quickshell/backend/target/release/build/serde/20d21ffd86903264/out

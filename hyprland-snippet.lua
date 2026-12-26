@@ -16,7 +16,7 @@ hl.layer_rule({
 })
 
 -- IPC Keybinds (matches shell.qml IpcHandler target = "island")
-hl.bind("SUPER + D", hl.dsp.exec_cmd("qs ipc call island toggleApps"))
+hl.bind("SUPER + space", hl.dsp.exec_cmd("qs ipc call island toggleApps"))
 hl.bind("SUPER + M", hl.dsp.exec_cmd("qs ipc call island toggleMusic"))
 hl.bind("SUPER + L", hl.dsp.exec_cmd("qs ipc call island toggleLyrics"))
 hl.bind("SUPER + W", hl.dsp.exec_cmd("qs ipc call island toggleWallpaper"))

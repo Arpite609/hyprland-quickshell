@@ -63,6 +63,14 @@ Item {
         "rgba(230, 200, 150, 0.42)",
         "rgba(242, 217, 174, 0.92)"
     ]
+    property real lastBackendPos: 0.0
+    property double lastBoundaryPollMs: 0
+    // 3 vibrant [r, g, b] stops extracted from the active media thumbnail
+    property var auroraPalette: [
+        [255, 78, 92],   // Primary dominant accent (also drives thumb & glow)
+        [244, 63, 194],  // Secondary vivid thumbnail hue
+        [102, 108, 255]  // Tertiary complementary/analogous hue
+    ]
 
     // ---------------------------------------------------------
     // WINDOW OPEN HOOKS
@@ -241,6 +249,17 @@ Item {
 
         if (isDragging) return;
 
+        // Detect repeat-one wrap-around (player jumped backward near start of same track)
+        let loopedBack = (p.pos + 1.5 < lastBackendPos) || (p.pos < 2.0 && positionSec > 4.0);
+        lastBackendPos = p.pos;
+
+        if (loopedBack) {
+            targetSeekSec = -1;
+            lastSeekTimestamp = 0;
+            setClockAnchor(p.pos, now);
+            return;
+        }
+
         // If we recently seeked, only accept D-Bus position updates that have caught up
         if (inSeekGuard && targetSeekSec >= 0) {
             if (Math.abs(p.pos - targetSeekSec) <= 1.8) {
@@ -251,7 +270,7 @@ Item {
         }
 
         let liveEst = computeLivePosition(now);
-        if (forcePosReset || Math.abs(p.pos - liveEst) > 2.0) {
+        if (forcePosReset || Math.abs(p.pos - liveEst) > 0.9) {
             setClockAnchor(p.pos, now);
         }
 
@@ -360,6 +379,15 @@ Item {
 
             if (playerRoot.isPlaying && !playerRoot.isDragging && playerRoot.lengthSec > 0) {
                 playerRoot.positionSec = playerRoot.computeLivePosition(now);
+
+                // Near track end: poll backend every 400ms to catch Repeat-One wrap-around immediately
+                if (playerRoot.positionSec >= playerRoot.lengthSec - 0.35
+                    && (now - playerRoot.lastBoundaryPollMs) >= 400) {
+                    playerRoot.lastBoundaryPollMs = now;
+                    if (playerRoot.backend && playerRoot.backend.mediaRefresh) {
+                        playerRoot.backend.mediaRefresh();
+                    }
+                }
             }
 
             if (playerRoot.visible && playerRoot.width > 20) {
@@ -500,9 +528,46 @@ Item {
                 // ---------------------------------------------------------
                 Canvas {
                     id: artColorSampler
-                    width: 16
-                    height: 16
+                    width: 24
+                    height: 24
                     visible: false
+
+                    function rgbToHsl(r, g, b) {
+                        r /= 255; g /= 255; b /= 255;
+                        let max = Math.max(r, g, b), min = Math.min(r, g, b);
+                        let h = 0, s = 0, l = (max + min) / 2;
+                        if (max !== min) {
+                            let d = max - min;
+                            s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+                            if (max === r) h = ((g - b) / d + (g < b ? 6 : 0)) / 6;
+                            else if (max === g) h = ((b - r) / d + 2) / 6;
+                            else h = ((r - g) / d + 4) / 6;
+                        }
+                        return [h, s, l];
+                    }
+
+                    function hslToRgb(h, s, l) {
+                        h = ((h % 1.0) + 1.0) % 1.0;
+                        let r, g, b;
+                        if (s === 0) {
+                            r = g = b = l;
+                        } else {
+                            let q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+                            let p = 2 * l - q;
+                            let hue2rgb = (t) => {
+                                if (t < 0) t += 1;
+                                if (t > 1) t -= 1;
+                                if (t < 1/6) return p + (q - p) * 6 * t;
+                                if (t < 1/2) return q;
+                                if (t < 2/3) return p + (q - p) * (2/3 - t) * 6;
+                                return p;
+                            };
+                            r = hue2rgb(h + 1/3);
+                            g = hue2rgb(h);
+                            b = hue2rgb(h - 1/3);
+                        }
+                        return [Math.round(r * 255), Math.round(g * 255), Math.round(b * 255)];
+                    }
 
                     onPaint: {
                         if (albumImage.status !== Image.Ready || playerRoot.trackArtUrl === "") return;
@@ -511,88 +576,77 @@ Item {
                         ctx.drawImage(albumImage, 0, 0, width, height);
 
                         let imgData = ctx.getImageData(0, 0, width, height).data;
-                        let buckets = [[], [], [], []];
-                        let lowColorSamples = 0;
-                        let validSamples = 0;
+
+                        // 12 hue bins (30 deg each), weighted by pixel vibrancy
+                        let bins = [];
+                        for (let b = 0; b < 12; b++) bins.push({ score: 0, hSum: 0, sSum: 0, lSum: 0, wSum: 0 });
 
                         for (let i = 0; i < imgData.length; i += 4) {
-                            let r = imgData[i];
-                            let g = imgData[i + 1];
-                            let b = imgData[i + 2];
-                            let a = imgData[i + 3];
-                            if (a < 128) continue;
+                            if (imgData[i + 3] < 128) continue;
+                            let hsl = rgbToHsl(imgData[i], imgData[i + 1], imgData[i + 2]);
+                            let h = hsl[0], s = hsl[1], l = hsl[2];
+                            if (l < 0.10 || l > 0.92 || s < 0.14) continue;
 
-                            let max = Math.max(r, g, b);
-                            let min = Math.min(r, g, b);
-                            let lum = (max + min) / 2;
-                            if (lum < 28 || lum > 244) continue;
-
-                            validSamples++;
-                            let chroma = max - min;
-
-                            // Low-colored / desaturated pixels are steered toward Translucent Sand Dunes
-                            if (chroma < 26) {
-                                lowColorSamples++;
-                                continue;
-                            }
-
-                            let avg = (r + g + b) / 3;
-                            let boost = 1.38;
-                            let br = Math.min(255, Math.max(65, Math.round(avg + (r - avg) * boost)));
-                            let bg = Math.min(255, Math.max(65, Math.round(avg + (g - avg) * boost)));
-                            let bb = Math.min(255, Math.max(65, Math.round(avg + (b - avg) * boost)));
-
-                            let bIdx = 0;
-                            if (br >= bg && br >= bb) {
-                                bIdx = (bg >= bb) ? 0 : 1;
-                            } else if (bg >= br && bg >= bb) {
-                                bIdx = 2;
-                            } else {
-                                bIdx = 3;
-                            }
-                            buckets[bIdx].push([br, bg, bb]);
+                            let idx = Math.floor(h * 12) % 12;
+                            // Favor saturated, mid-bright colors that glow nicely on dark cards
+                            let weight = (s * s) * (1.0 - Math.abs(l - 0.52));
+                            bins[idx].score += weight;
+                            bins[idx].hSum += h * weight;
+                            bins[idx].sSum += s * weight;
+                            bins[idx].lSum += l * weight;
+                            bins[idx].wSum += weight;
                         }
 
-                        buckets.sort((a, b) => a.length - b.length);
+                        let ranked = bins
+                            .map((bin, idx) => ({ idx: idx, bin: bin }))
+                            .filter(x => x.bin.wSum > 0.05)
+                            .sort((a, b) => b.bin.score - a.bin.score);
 
-                        let vibrantAlphas = [0.22, 0.34, 0.48, 0.95];
-                        let duneAlphas = playerRoot.sandDuneAlphas;
-                        let dunes = playerRoot.sandDuneFallbacks;
+                        let pickedHsl = [];
+                        for (let k = 0; k < ranked.length && pickedHsl.length < 3; k++) {
+                            let b = ranked[k].bin;
+                            let h = b.hSum / b.wSum;
+                            let s = Math.max(0.76, Math.min(0.98, (b.sSum / b.wSum) * 1.25));
+                            let l = Math.max(0.50, Math.min(0.64, (b.lSum / b.wSum) * 0.6 + 0.25));
 
-                        // Ratio of desaturated pixels determines how strongly we blend in translucent Sand Dunes
-                        let desatRatio = validSamples > 0 ? (lowColorSamples / validSamples) : 1.0;
-
-                        let extracted = [];
-                        for (let idx = 0; idx < 4; idx++) {
-                            let list = buckets[idx];
-                            let duneRgb = dunes[idx];
-
-                            if (list.length > 0 && desatRatio < 0.82) {
-                                let sr = 0, sg = 0, sb = 0;
-                                for (let k = 0; k < list.length; k++) {
-                                    sr += list[k][0];
-                                    sg += list[k][1];
-                                    sb += list[k][2];
+                            // Ensure distinct hue separation (>= 40 deg) for a multi-color aurora
+                            let tooClose = false;
+                            for (let p = 0; p < pickedHsl.length; p++) {
+                                let dh = Math.abs(h - pickedHsl[p][0]);
+                                if (Math.min(dh, 1.0 - dh) < 0.11) {
+                                    tooClose = true;
+                                    break;
                                 }
-                                sr = Math.round(sr / list.length);
-                                sg = Math.round(sg / list.length);
-                                sb = Math.round(sb / list.length);
+                            }
+                            if (!tooClose) pickedHsl.push([h, s, l]);
+                        }
 
-                                // Blend color & translucency toward Sand Dunes when bucket has few vibrant pixels
-                                let duneWeight = (list.length < 6) ? 0.55 : (desatRatio * 0.45);
-                                let fr = Math.round(sr * (1.0 - duneWeight) + duneRgb[0] * duneWeight);
-                                let fg = Math.round(sg * (1.0 - duneWeight) + duneRgb[1] * duneWeight);
-                                let fb = Math.round(sb * (1.0 - duneWeight) + duneRgb[2] * duneWeight);
-                                let fa = (vibrantAlphas[idx] * (1.0 - duneWeight) + duneAlphas[idx] * duneWeight).toFixed(2);
-
-                                extracted.push("rgba(" + fr + "," + fg + "," + fb + "," + fa + ")");
-                            } else {
-                                // Less-colored / monochrome fallback -> Translucent Sand Dunes
-                                extracted.push("rgba(" + duneRgb[0] + "," + duneRgb[1] + "," + duneRgb[2] + "," + duneAlphas[idx] + ")");
+                        // Fill remaining slots with vibrant harmonious companion hues
+                        if (pickedHsl.length === 0) {
+                            pickedHsl = [[0.98, 0.88, 0.58], [0.87, 0.90, 0.60], [0.64, 0.88, 0.62]];
+                        } else {
+                            let base = pickedHsl[0];
+                            if (pickedHsl.length === 1) {
+                                pickedHsl.push([(base[0] + 0.11) % 1.0, 0.92, 0.60]);
+                            }
+                            if (pickedHsl.length === 2) {
+                                pickedHsl.push([(base[0] + 0.86) % 1.0, 0.88, 0.62]);
                             }
                         }
 
-                        playerRoot.waveColors = extracted;
+                        let pal = [
+                            hslToRgb(pickedHsl[0][0], pickedHsl[0][1], pickedHsl[0][2]),
+                            hslToRgb(pickedHsl[1][0], pickedHsl[1][1], pickedHsl[1][2]),
+                            hslToRgb(pickedHsl[2][0], pickedHsl[2][1], pickedHsl[2][2])
+                        ];
+
+                        playerRoot.auroraPalette = pal;
+                        playerRoot.waveColors = [
+                            "rgba(" + pal[2][0] + "," + pal[2][1] + "," + pal[2][2] + ",0.85)",
+                            "rgba(" + pal[1][0] + "," + pal[1][1] + "," + pal[1][2] + ",0.90)",
+                            "rgba(" + pal[0][0] + "," + pal[0][1] + "," + pal[0][2] + ",0.95)",
+                            "rgba(" + pal[0][0] + "," + pal[0][1] + "," + pal[0][2] + ",1.0)"
+                        ];
                         if (playerRoot.visible && playerRoot.width > 20) waveCanvas.requestPaint();
                     }
                 }
@@ -805,7 +859,11 @@ Item {
             Item {
                 id: seekTrack
                 Layout.fillWidth: true
-                Layout.preferredHeight: 24
+                Layout.preferredHeight: 34
+
+                readonly property real baseY: height - 11
+                readonly property real thumbSize: 16
+                readonly property real thumbRadius: thumbSize / 2
 
                 readonly property real effectiveRatio: {
                     if (playerRoot.lengthSec <= 0) return 0.0;
@@ -813,35 +871,24 @@ Item {
                     return Math.max(0.0, Math.min(1.0, playerRoot.positionSec / playerRoot.lengthSec));
                 }
 
-                onWidthChanged: {
-                    if (width > 0) if (playerRoot.visible && playerRoot.width > 20) waveCanvas.requestPaint();
+                readonly property var c0: (playerRoot.auroraPalette && playerRoot.auroraPalette[0]) ? playerRoot.auroraPalette[0] : [255, 78, 92]
+                readonly property var c1: (playerRoot.auroraPalette && playerRoot.auroraPalette[1]) ? playerRoot.auroraPalette[1] : [244, 63, 194]
+                readonly property var c2: (playerRoot.auroraPalette && playerRoot.auroraPalette[2]) ? playerRoot.auroraPalette[2] : [102, 108, 255]
+
+                function rgbaStr(rgb, a) {
+                    return "rgba(" + rgb[0] + "," + rgb[1] + "," + rgb[2] + "," + a + ")";
                 }
 
-                // Continuous, non-resetting phase variable driven by frameTicker
+                readonly property string thumbFillColor: rgbaStr(c0, 1.0)
+
+                onWidthChanged: {
+                    if (width > 0 && playerRoot.visible && playerRoot.width > 20) waveCanvas.requestPaint();
+                }
+
+                // Driven by FrameAnimation in Player.qml (only ticks while visible & playing)
                 property real wavePhase: 0.0
                 property real waveAmplitude: playerRoot.isPlaying && !playerRoot.isDragging ? 1.0 : 0.0
-                Behavior on waveAmplitude { NumberAnimation { duration: 320; easing.type: Easing.OutCubic } }
-
-                // Unplayed background rail
-                Rectangle {
-                    anchors.centerIn: parent
-                    width: parent.width
-                    height: 4
-                    radius: 2
-                    color: "#2b2b2b"
-                }
-
-                // Hover preview ghost indicator
-                Rectangle {
-                    visible: seekArea.containsMouse && !playerRoot.isDragging && playerRoot.lengthSec > 0
-                    y: (parent.height - height) / 2
-                    x: 0
-                    width: Math.max(0, Math.min(parent.width, seekArea.hoverX))
-                    height: 4
-                    radius: 2
-                    color: "#ffffff"
-                    opacity: 0.12
-                }
+                Behavior on waveAmplitude { NumberAnimation { duration: 360; easing.type: Easing.OutCubic } }
 
                 Canvas {
                     id: waveCanvas
@@ -851,8 +898,8 @@ Item {
 
                     property real progressRatio: seekTrack.effectiveRatio
 
-                    onProgressRatioChanged: requestPaint()
-                    onWidthChanged: requestPaint()
+                    onProgressRatioChanged: if (playerRoot.visible && playerRoot.width > 20) requestPaint()
+                    onWidthChanged: if (playerRoot.visible && playerRoot.width > 20) requestPaint()
 
                     Connections {
                         target: seekTrack
@@ -860,7 +907,7 @@ Item {
                     }
                     Connections {
                         target: playerRoot
-                        function onWaveColorsChanged() { if (playerRoot.visible && playerRoot.width > 20) waveCanvas.requestPaint(); }
+                        function onAuroraPaletteChanged() { if (playerRoot.visible && playerRoot.width > 20) waveCanvas.requestPaint(); }
                     }
 
                     onPaint: {
@@ -870,97 +917,173 @@ Item {
                         let totalW = seekTrack.width;
                         if (totalW <= 0) return;
 
-                        let activeW = totalW * progressRatio;
-                        let midY = height / 2;
+                        let baseY = seekTrack.baseY;
+                        let thumbR = seekTrack.thumbRadius;
+                        let thumbX = Math.max(thumbR + 2, Math.min(totalW - thumbR - 2, totalW * progressRatio));
+                        let playedEnd = Math.max(0, thumbX - thumbR + 1);
+                        let unplayedStart = Math.min(totalW, thumbX + thumbR + 4);
+                        let amp = seekTrack.waveAmplitude;
+                        let phase = seekTrack.wavePhase;
 
-                        if (activeW <= 1) return;
+                        let c0 = seekTrack.c0;
+                        let c1 = seekTrack.c1;
+                        let c2 = seekTrack.c2;
 
                         ctx.lineCap = "round";
                         ctx.lineJoin = "round";
 
-                        // ---------------------------------------------------------
-                        // 1. TRANSLUCENT SAND MOUNTAINS / DUNES (FILLED SILHOUETTES)
-                        // ---------------------------------------------------------
-                        let duneBaseY = midY + (3.2 * seekTrack.waveAmplitude) + 1.8;
-                        let duneLayers = [
-                            // Distant tall desert mountains (slow parallax drift backward)
-                            { span: 96.0, speed: 0.35, phaseOff: 0.4, maxH: 10.5, skew: 0.38 },
-                            // Midground wind-swept sand dunes
-                            { span: 64.0, speed: 0.62, phaseOff: 2.3, maxH: 8.2,  skew: 0.45 },
-                            // Foreground low dune ridges
-                            { span: 42.0, speed: 0.92, phaseOff: 4.5, maxH: 6.0,  skew: 0.32 }
-                        ];
-
-                        let step = 1.5;
-
-                        for (let d = 0; d < duneLayers.length; d++) {
-                            let dune = duneLayers[d];
-                            ctx.fillStyle = playerRoot.waveColors[d] || "rgba(214, 178, 124, 0.28)";
-
+                        // 1. UNPLAYED TRACK RAIL (crisp rounded gray bar with gap after thumb)
+                        if (unplayedStart < totalW - 2) {
+                            ctx.strokeStyle = "rgba(255, 255, 255, 0.30)";
+                            ctx.lineWidth = 3.2;
                             ctx.beginPath();
-                            ctx.moveTo(0, duneBaseY);
-
-                            for (let x = 0; x <= activeW; x += step) {
-                                // Smooth taper at left origin and right scrub thumb
-                                let edgeTaper = Math.min(1.0, Math.min(x / 14.0, (activeW - x) / 14.0));
-                                let theta = (x / dune.span) * (Math.PI * 2) + (seekTrack.wavePhase * dune.speed) + dune.phaseOff;
-
-                                // Asymmetric sand mountain profile: gentle windward climb + steeper leeward slip-face
-                                let primaryPeak = Math.pow(0.5 + 0.5 * Math.sin(theta), 1.45);
-                                let ridgeCrest = Math.pow(0.5 + 0.5 * Math.sin(theta * 2.0 - 0.75), 1.8) * dune.skew;
-                                let normalizedHeight = (primaryPeak + ridgeCrest) / (1.0 + dune.skew);
-
-                                let mountainHeight = (1.5 + (dune.maxH * seekTrack.waveAmplitude * normalizedHeight)) * edgeTaper;
-                                let y = duneBaseY - mountainHeight;
-                                ctx.lineTo(x, y);
-                            }
-
-                            ctx.lineTo(activeW, duneBaseY);
-                            ctx.closePath();
-                            ctx.fill();
+                            ctx.moveTo(unplayedStart, baseY);
+                            ctx.lineTo(totalW - 2, baseY);
+                            ctx.stroke();
                         }
 
-                        // ---------------------------------------------------------
-                        // 2. PRIMARY FOREGROUND CREST SQUIGGLE (CONTINUOUS LINE)
-                        // ---------------------------------------------------------
-                        ctx.lineWidth = 2.8;
-                        ctx.strokeStyle = playerRoot.waveColors[3] || "rgba(242, 217, 174, 0.92)";
+                        // Subtle hover preview along unplayed rail
+                        if (seekArea.containsMouse && !playerRoot.isDragging && playerRoot.lengthSec > 0 && seekArea.hoverX > unplayedStart) {
+                            ctx.strokeStyle = "rgba(255, 255, 255, 0.22)";
+                            ctx.lineWidth = 3.2;
+                            ctx.beginPath();
+                            ctx.moveTo(unplayedStart, baseY);
+                            ctx.lineTo(Math.min(totalW - 2, seekArea.hoverX), baseY);
+                            ctx.stroke();
+                        }
 
+                        // 2. MULTI-COLOR AURORA SILK RIBBONS (from ongoing thumbnail colors)
+                        if (playedEnd > 14 && amp > 0.01) {
+                            let step = 2.0;
+
+                            // Helper to draw one smooth Gaussian-enveloped aurora ribbon
+                            let drawRibbon = (fillStyle, rimStyle, maxH, span, speed, phaseOff, peakShift, skew) => {
+                                let breath = 0.88 + 0.12 * Math.sin(phase * 0.95 + phaseOff);
+                                let pts = [];
+
+                                for (let x = 2; x <= playedEnd; x += step) {
+                                    let t = x / playedEnd;
+                                    // Smooth asymmetric bell + smoothstep taper (no corner kinks near ends)
+                                    let shiftedT = Math.pow(t, peakShift);
+                                    let s = Math.sin(shiftedT * Math.PI);
+                                    let env = s * s * (3.0 - 2.0 * s);
+
+                                    // `+ (phase * speed)` flows smoothly BACKWARDS (right -> left away from thumb)
+                                    let theta = (x / span) * (Math.PI * 2.0) + (phase * speed) + phaseOff;
+                                    let w1 = 0.5 + 0.5 * Math.sin(theta);
+                                    let w2 = 0.5 + 0.5 * Math.sin(theta * 1.65 - 0.85);
+                                    let wave = (Math.pow(w1, 1.35) + Math.pow(w2, 1.6) * skew) / (1.0 + skew);
+
+                                    let h = (maxH * breath * (0.22 + 0.78 * wave)) * env * amp;
+                                    pts.push([x, baseY - h]);
+                                }
+
+                                if (pts.length < 2) return;
+
+                                // Fill with quadratic midpoint smoothing for silky anti-aliased curves
+                                ctx.fillStyle = fillStyle;
+                                ctx.beginPath();
+                                ctx.moveTo(2, baseY);
+                                ctx.lineTo(pts[0][0], pts[0][1]);
+
+                                for (let i = 1; i < pts.length - 1; i++) {
+                                    let mx = (pts[i][0] + pts[i + 1][0]) * 0.5;
+                                    let my = (pts[i][1] + pts[i + 1][1]) * 0.5;
+                                    ctx.quadraticCurveTo(pts[i][0], pts[i][1], mx, my);
+                                }
+                                let last = pts[pts.length - 1];
+                                ctx.lineTo(last[0], last[1]);
+                                ctx.lineTo(playedEnd, baseY);
+                                ctx.closePath();
+                                ctx.fill();
+
+                                // Subtle luminous crest rim along the top curve
+                                if (rimStyle) {
+                                    ctx.strokeStyle = rimStyle;
+                                    ctx.lineWidth = 0.9;
+                                    ctx.beginPath();
+                                    ctx.moveTo(pts[0][0], pts[0][1]);
+                                    for (let i = 1; i < pts.length - 1; i++) {
+                                        let mx = (pts[i][0] + pts[i + 1][0]) * 0.5;
+                                        let my = (pts[i][1] + pts[i + 1][1]) * 0.5;
+                                        ctx.quadraticCurveTo(pts[i][0], pts[i][1], mx, my);
+                                    }
+                                    ctx.lineTo(last[0], last[1]);
+                                    ctx.stroke();
+                                }
+                            };
+
+                            // Layer A (Back tall ribbon): slow deep parallax backwards (c2 -> c1 -> c0)
+                            let gBack = ctx.createLinearGradient(0, 0, playedEnd, 0);
+                            gBack.addColorStop(0.0, seekTrack.rgbaStr(c2, 0.84));
+                            gBack.addColorStop(0.45, seekTrack.rgbaStr(c1, 0.92));
+                            gBack.addColorStop(1.0, seekTrack.rgbaStr(c0, 0.96));
+                            drawRibbon(gBack, "rgba(255, 255, 255, 0.14)", 16.8, 122.0, 0.70, 0.4, 0.92, 0.24);
+
+                            // Layer B (Mid vibrant ribbon): medium backwards drift (c1 -> c0 -> c2)
+                            let gMid = ctx.createLinearGradient(0, 0, playedEnd, 0);
+                            gMid.addColorStop(0.0, seekTrack.rgbaStr(c1, 0.80));
+                            gMid.addColorStop(0.50, seekTrack.rgbaStr(c0, 0.95));
+                            gMid.addColorStop(1.0, seekTrack.rgbaStr(c1, 0.88));
+                            drawRibbon(gMid, "rgba(255, 255, 255, 0.22)", 13.6, 90.0, 1.05, 2.2, 1.08, 0.30);
+
+                            // Layer C (Front luminous white silk core): fastest foreground parallax backwards
+                            let gWhite = ctx.createLinearGradient(0, baseY - 10, 0, baseY);
+                            gWhite.addColorStop(0.0, "rgba(255, 255, 255, 0.97)");
+                            gWhite.addColorStop(0.72, "rgba(255, 255, 255, 0.88)");
+                            gWhite.addColorStop(1.0, seekTrack.rgbaStr(c0, 0.62));
+                            drawRibbon(gWhite, "rgba(255, 255, 255, 0.45)", 9.4, 74.0, 1.45, 4.1, 0.96, 0.18);
+                        }
+
+                        // 3. PLAYED BASELINE BAR (subtle white-to-accent gradient anchoring the wave)
+                        if (playedEnd > 2) {
+                            let gLine = ctx.createLinearGradient(0, 0, playedEnd, 0);
+                            gLine.addColorStop(0.0, "rgba(255, 255, 255, 0.88)");
+                            gLine.addColorStop(0.7, "rgba(255, 255, 255, 0.95)");
+                            gLine.addColorStop(1.0, seekTrack.rgbaStr(c0, 1.0));
+                            ctx.strokeStyle = gLine;
+                            ctx.lineWidth = 3.2;
+                            ctx.beginPath();
+                            ctx.moveTo(2, baseY);
+                            ctx.lineTo(playedEnd, baseY);
+                            ctx.stroke();
+                        }
+
+                        // 4. SOFT NEON RADIAL GLOW BEHIND THE THUMB (zero extra FBO/DropShadow cost)
+                        let glowR = (playerRoot.isDragging ? 20 : 16) * (0.7 + 0.3 * amp);
+                        let glow = ctx.createRadialGradient(thumbX, baseY, thumbR * 0.5, thumbX, baseY, glowR);
+                        glow.addColorStop(0.0, seekTrack.rgbaStr(c0, 0.68));
+                        glow.addColorStop(0.55, seekTrack.rgbaStr(c0, 0.24));
+                        glow.addColorStop(1.0, seekTrack.rgbaStr(c0, 0.0));
+                        ctx.fillStyle = glow;
                         ctx.beginPath();
-                        ctx.moveTo(0, midY);
-
-                        let crestWl = 32.0;
-                        let crestSpeed = 1.25;
-                        let crestAmp = 2.8 * seekTrack.waveAmplitude;
-
-                        for (let x = 0; x <= activeW; x += step) {
-                            let edgeDamp = Math.min(1.0, Math.min(x / 12.0, (activeW - x) / 12.0));
-                            let theta = (x / crestWl) * (Math.PI * 2) + (seekTrack.wavePhase * crestSpeed);
-                            let y = midY + Math.sin(theta) * (crestAmp * edgeDamp);
-                            ctx.lineTo(x, y);
-                        }
-
-                        ctx.lineTo(activeW, midY);
-                        ctx.stroke();
+                        ctx.arc(thumbX, baseY, glowR, 0, Math.PI * 2);
+                        ctx.fill();
                     }
                 }
 
+                // 5. WHITE-RINGED ACCENT THUMB
                 Rectangle {
                     id: scrubThumb
-                    width: 10
-                    height: 10
-                    radius: 5
-                    color: "#ffffff"
-                    anchors.verticalCenter: parent.verticalCenter
+                    width: seekTrack.thumbSize
+                    height: seekTrack.thumbSize
+                    radius: width / 2
+                    color: seekTrack.thumbFillColor
+                    border.color: "#ffffff"
+                    border.width: 2.5
+                    antialiasing: true
                     z: 5
 
+                    Behavior on color { ColorAnimation { duration: 350 } }
+
+                    y: seekTrack.baseY - (height / 2)
                     x: {
                         if (seekTrack.width <= 0) return 0;
-                        return Math.max(0, Math.min(seekTrack.width - width, (seekTrack.width * seekTrack.effectiveRatio) - (width / 2)));
+                        return Math.max(2, Math.min(seekTrack.width - width - 2, (seekTrack.width * seekTrack.effectiveRatio) - (width / 2)));
                     }
 
-                    scale: playerRoot.isDragging ? 1.35 : (seekArea.containsMouse ? 1.15 : (playerRoot.isPlaying ? 1.0 : 0.85))
-                    Behavior on scale { NumberAnimation { duration: 180; easing.type: Easing.OutQuint } }
+                    scale: playerRoot.isDragging ? 1.22 : (seekArea.containsMouse ? 1.12 : 1.0)
+                    Behavior on scale { NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
                 }
 
                 MouseArea {
@@ -995,7 +1118,13 @@ Item {
                             playerRoot.dragRatio = ratioFromMouse(mouse.x);
                             playerRoot.positionSec = playerRoot.dragRatio * playerRoot.lengthSec;
                             if (playerRoot.visible && playerRoot.width > 20) waveCanvas.requestPaint();
+                        } else if (playerRoot.visible && playerRoot.width > 20) {
+                            waveCanvas.requestPaint();
                         }
+                    }
+
+                    onExited: {
+                        if (playerRoot.visible && playerRoot.width > 20) waveCanvas.requestPaint();
                     }
 
                     onReleased: (mouse) => {

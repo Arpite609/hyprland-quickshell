@@ -106,6 +106,7 @@ pub fn query_and_emit_media(emitter: &Emitter, has_playing: &Arc<AtomicBool>) {
         } else {
             raw_len
         };
+        let pos = if length > 0.0 { pos.min(length) } else { pos };
         let raw_title = parts.get(4).map(|s| s.trim()).unwrap_or("");
         let raw_artist = parts.get(5).map(|s| s.trim()).unwrap_or("");
         let raw_art = parts.get(6).map(|s| s.trim()).unwrap_or("");
@@ -175,7 +176,7 @@ pub fn spawn_media_watcher(emitter: Emitter, has_playing: Arc<AtomicBool>) {
 
     // Gentle 5s drift-correction sync ONLY when a player is actively Playing
     thread::spawn(move || loop {
-        thread::sleep(Duration::from_secs(5));
+        thread::sleep(Duration::from_secs(2));
         if playing_sync.load(Ordering::Relaxed) {
             query_and_emit_media(&emitter_sync, &playing_sync);
         }
