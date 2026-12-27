@@ -1,2 +1,2 @@
 .gitignore
-backend/target/
+/backend/target/
