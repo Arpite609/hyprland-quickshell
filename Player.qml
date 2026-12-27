@@ -240,38 +240,37 @@ Item {
         if (p.artUrl && p.artUrl !== "") trackArtUrl = p.artUrl;
         if (p.length > 0) lengthSec = p.length;
 
+        let clampedPos = (lengthSec > 0) ? Math.max(0.0, Math.min(lengthSec, p.pos)) : Math.max(0.0, p.pos);
+        let prevPos = lastBackendPos;
+        lastBackendPos = clampedPos;
+
         if (playerChanged || trackChanged) {
             targetSeekSec = -1;
             lastSeekTimestamp = 0;
-            setClockAnchor(p.pos, now);
+            setClockAnchor(clampedPos, now);
             return;
         }
 
         if (isDragging) return;
 
-        // Detect repeat-one wrap-around (player jumped backward near start of same track)
-        let loopedBack = (p.pos + 1.5 < lastBackendPos) || (p.pos < 2.0 && positionSec > 4.0);
-        lastBackendPos = p.pos;
-
-        if (loopedBack) {
-            targetSeekSec = -1;
-            lastSeekTimestamp = 0;
-            setClockAnchor(p.pos, now);
-            return;
-        }
-
-        // If we recently seeked, only accept D-Bus position updates that have caught up
+        // If we recently seeked, only accept D-Bus updates once caught up
         if (inSeekGuard && targetSeekSec >= 0) {
-            if (Math.abs(p.pos - targetSeekSec) <= 1.8) {
+            if (Math.abs(clampedPos - targetSeekSec) <= 1.5) {
                 targetSeekSec = -1;
-                setClockAnchor(p.pos, now);
+                setClockAnchor(clampedPos, now);
             }
             return;
         }
 
         let liveEst = computeLivePosition(now);
-        if (forcePosReset || Math.abs(p.pos - liveEst) > 0.9) {
-            setClockAnchor(p.pos, now);
+        // Catch any repeat/loop wrap-around (including very short videos)
+        let loopedBack = (prevPos >= 0 && (clampedPos + 0.4 < prevPos))
+                      || (clampedPos + 0.6 < liveEst);
+
+        if (forcePosReset || loopedBack || Math.abs(clampedPos - liveEst) > 1.0) {
+            targetSeekSec = -1;
+            lastSeekTimestamp = 0;
+            setClockAnchor(clampedPos, now);
         }
 
         if (playerRoot.visible && playerRoot.width > 20) waveCanvas.requestPaint();
@@ -378,11 +377,14 @@ Item {
             }
 
             if (playerRoot.isPlaying && !playerRoot.isDragging && playerRoot.lengthSec > 0) {
-                playerRoot.positionSec = playerRoot.computeLivePosition(now);
+                let rawLive = playerRoot.anchorPos + Math.max(0.0, (now - playerRoot.anchorTime) / 1000.0);
+                playerRoot.positionSec = Math.min(playerRoot.lengthSec, rawLive);
 
-                // Near track end: poll backend every 400ms to catch Repeat-One wrap-around immediately
-                if (playerRoot.positionSec >= playerRoot.lengthSec - 0.35
-                    && (now - playerRoot.lastBoundaryPollMs) >= 400) {
+                let nearEnd = rawLive >= (playerRoot.lengthSec - 0.8);
+                let isShortClip = playerRoot.lengthSec <= 20.0;
+                let pollMs = nearEnd ? 250 : (isShortClip ? 650 : 999999);
+
+                if ((nearEnd || isShortClip) && (now - playerRoot.lastBoundaryPollMs) >= pollMs) {
                     playerRoot.lastBoundaryPollMs = now;
                     if (playerRoot.backend && playerRoot.backend.mediaRefresh) {
                         playerRoot.backend.mediaRefresh();
@@ -466,20 +468,23 @@ Item {
     ColumnLayout {
         id: contentColumn
         anchors.fill: parent
-        anchors.leftMargin: playerRoot.playerList.length > 1 ? 12 : 0
-        spacing: 10
+        anchors.leftMargin: playerRoot.playerList.length > 1 ? 14 : 4
+        anchors.rightMargin: playerRoot.playerList.length > 1 ? 14 : 4
+        spacing: 0
 
         property real slideOffsetY: 0
         transform: Translate { y: contentColumn.slideOffsetY }
 
         RowLayout {
             Layout.fillWidth: true
+            Layout.preferredHeight: 52
             spacing: 12
 
             Item {
                 id: albumArtContainer
-                width: 52
-                height: 52
+                Layout.preferredWidth: 52
+                Layout.preferredHeight: 52
+                Layout.alignment: Qt.AlignVCenter
 
                 Rectangle {
                     id: albumBase
@@ -680,7 +685,8 @@ Item {
 
             ColumnLayout {
                 Layout.fillWidth: true
-                spacing: 3
+                Layout.alignment: Qt.AlignVCenter
+                spacing: 4
 
                 RowLayout {
                     Layout.fillWidth: true
@@ -699,7 +705,9 @@ Item {
                     Rectangle {
                         id: playerSourceBadge
                         visible: playerRoot.activePlayerName !== ""
-                        height: 18
+                        Layout.preferredHeight: 18
+                        Layout.preferredWidth: badgeRow.implicitWidth + 12
+                        Layout.alignment: Qt.AlignVCenter
                         radius: 9
                         color: badgeMouseArea.containsMouse
                             ? "#2f3549"
@@ -786,8 +794,8 @@ Item {
 
             // Visualizer Bars
             Item {
-                width: 32
-                height: 24
+                Layout.preferredWidth: 32
+                Layout.preferredHeight: 24
                 Layout.alignment: Qt.AlignVCenter | Qt.AlignRight
 
                 Row {
@@ -838,8 +846,14 @@ Item {
         // ---------------------------------------------------------
         // SAND MOUNTAIN DUNES & CONTINUOUS BACKWARD SEEKBAR SYSTEM
         // ---------------------------------------------------------
+        Item { Layout.fillHeight: true; Layout.minimumHeight: 4 }
+
+        // ---------------------------------------------------------
+        // AURORA SEEKBAR SYSTEM (TIMESTAMPS ALIGNED TO baseY)
+        // ---------------------------------------------------------
         RowLayout {
             Layout.fillWidth: true
+            Layout.preferredHeight: 34
             spacing: 8
 
             Text {
@@ -852,7 +866,10 @@ Item {
                 color: playerRoot.isDragging ? "#ffffff" : "#d6b27c"
                 font.pixelSize: 11
                 font.family: "JetBrains Mono"
-                Layout.minimumWidth: 32
+                horizontalAlignment: Text.AlignLeft
+                Layout.preferredWidth: 36
+                Layout.alignment: Qt.AlignBottom
+                Layout.bottomMargin: 4
                 Behavior on color { ColorAnimation { duration: 120 } }
             }
 
@@ -860,6 +877,7 @@ Item {
                 id: seekTrack
                 Layout.fillWidth: true
                 Layout.preferredHeight: 34
+                Layout.alignment: Qt.AlignVCenter
 
                 readonly property real baseY: height - 11
                 readonly property real thumbSize: 16
@@ -1141,12 +1159,7 @@ Item {
                         if (playerRoot.visible && playerRoot.width > 20) waveCanvas.requestPaint();
                     }
 
-                    onWheel: (wheel) => {
-                        if (playerRoot.lengthSec <= 0) return;
-                        let delta = (wheel.angleDelta.y > 0 || wheel.angleDelta.x > 0) ? 5.0 : -5.0;
-                        playerRoot.seekRelative(delta);
-                        wheel.accepted = true;
-                    }
+                    
                 }
             }
 
@@ -1156,9 +1169,13 @@ Item {
                 font.pixelSize: 11
                 font.family: "JetBrains Mono"
                 horizontalAlignment: Text.AlignRight
-                Layout.minimumWidth: 32
+                Layout.preferredWidth: 36
+                Layout.alignment: Qt.AlignBottom
+                Layout.bottomMargin: 4
             }
         }
+
+        Item { Layout.fillHeight: true; Layout.minimumHeight: 4 }
 
         // ---------------------------------------------------------
         // TRANSPORT CONTROLS
@@ -1166,6 +1183,7 @@ Item {
         RowLayout {
             id: controlsRow
             Layout.alignment: Qt.AlignHCenter
+            Layout.preferredHeight: 30
             spacing: 38
 
             readonly property bool hasActiveMedia: playerRoot.activePlayerName !== ""
@@ -1173,8 +1191,9 @@ Item {
             // Prev Button
             Item {
                 id: prevBtn
-                width: 28
-                height: 28
+                Layout.preferredWidth: 28
+                Layout.preferredHeight: 28
+                Layout.alignment: Qt.AlignVCenter
 
                 Item {
                     id: prevJellyContainer
@@ -1297,8 +1316,9 @@ Item {
             // Play/Pause Button
             Item {
                 id: playPauseBtn
-                width: 28
-                height: 28
+                Layout.preferredWidth: 28
+                Layout.preferredHeight: 28
+                Layout.alignment: Qt.AlignVCenter
 
                 Item {
                     id: jellyContainer
@@ -1422,8 +1442,9 @@ Item {
             // Next Button
             Item {
                 id: nextBtn
-                width: 28
-                height: 28
+                Layout.preferredWidth: 28
+                Layout.preferredHeight: 28
+                Layout.alignment: Qt.AlignVCenter
 
                 Item {
                     id: nextJellyContainer
