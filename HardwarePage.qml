@@ -203,7 +203,7 @@ Item {
                 font.pixelSize: 11
                 font.weight: Font.Bold
                 font.family: "JetBrains Mono"
-                color: (brightSliderBlock.animThumbX - brightSliderBlock.splitGap) > 46 ? "#11121a" : "#c0caf5"
+                color: (brightSliderBlock.animThumbX - brightSliderBlock.splitGap) > 36 ? "#11121a" : "#c0caf5"
                 z: 5
                 Behavior on color { ColorAnimation { duration: 140 } }
             }
@@ -216,7 +216,7 @@ Item {
                 text: brightSliderBlock.displayPct < 30 ? "󰃞" : (brightSliderBlock.displayPct < 70 ? "󰃟" : "󰃠")
                 font.pixelSize: 17
                 font.family: "JetBrains Mono"
-                color: (parent.width - (brightSliderBlock.animThumbX + brightSliderBlock.splitGap)) < 36 ? "#11121a" : "#c0caf5"
+                color: (parent.width - (brightSliderBlock.animThumbX + brightSliderBlock.splitGap)) < 26 ? "#11121a" : "#c0caf5"
                 z: 5
                 Behavior on color { ColorAnimation { duration: 140 } }
             }
@@ -355,7 +355,7 @@ Item {
                 font.pixelSize: 11
                 font.weight: Font.Bold
                 font.family: "JetBrains Mono"
-                color: (volSliderBlock.animThumbX - volSliderBlock.splitGap) > 46 ? "#11121a" : "#c0caf5"
+                color: (volSliderBlock.animThumbX - volSliderBlock.splitGap) > 36 ? "#11121a" : "#c0caf5"
                 z: 5
                 Behavior on color { ColorAnimation { duration: 140 } }
             }
@@ -409,7 +409,7 @@ Item {
                 text: (!rootPill || rootPill.isMuted) ? "󰝟" : (volSliderBlock.displayVol > 100 ? "󰕾" : "󰕿")
                 font.pixelSize: 17
                 font.family: "JetBrains Mono"
-                color: (parent.width - (volSliderBlock.animThumbX + volSliderBlock.splitGap)) < 36 ? "#11121a" : "#c0caf5"
+                color: (parent.width - (volSliderBlock.animThumbX + volSliderBlock.splitGap)) < 26 ? "#11121a" : "#c0caf5"
                 z: 7
                 Behavior on color { ColorAnimation { duration: 140 } }
 

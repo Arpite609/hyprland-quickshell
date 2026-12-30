@@ -507,7 +507,7 @@ Item {
                 font.pixelSize: 14
                 font.weight: Font.Bold
                 font.family: "JetBrains Mono"
-                color: (volumeContainer.isOverdrive || volumeContainer.baseNorm > 0.26) ? "#0b0d14" : "#e5e9f0"
+                color: (volumeContainer.isOverdrive || volumeContainer.baseNorm > 0.12) ? "#0b0d14" : "#e5e9f0"
             }
 
             Text {
@@ -519,7 +519,7 @@ Item {
                     : (volumeContainer.displayVol > 50 ? "󰕾" : "󰕿")
                 font.pixelSize: 18
                 font.family: "JetBrains Mono"
-                color: (volumeContainer.isOverdrive || volumeContainer.baseNorm > 0.82) ? "#0b0d14" : volumeContainer.activeCol
+                color: (volumeContainer.isOverdrive || volumeContainer.baseNorm > 0.92) ? "#0b0d14" : volumeContainer.activeCol
             }
         }
     }
@@ -600,7 +600,7 @@ Item {
                 font.pixelSize: 14
                 font.weight: Font.Bold
                 font.family: "JetBrains Mono"
-                color: brightnessContainer.displayNorm > 0.26 ? "#0b0d14" : "#e5e9f0"
+                color: brightnessContainer.displayNorm > 0.06 ? "#0b0d14" : "#e5e9f0"
             }
 
             Text {
@@ -610,7 +610,7 @@ Item {
                 text: brightnessContainer.displayBright < 35 ? "󰃞" : (brightnessContainer.displayBright < 70 ? "󰃟" : "󰃠")
                 font.pixelSize: 18
                 font.family: "JetBrains Mono"
-                color: brightnessContainer.displayNorm > 0.82 ? "#0b0d14" : "#ffc777"
+                color: brightnessContainer.displayNorm > 0.92 ? "#0b0d14" : "#ffc777"
             }
         }
     }

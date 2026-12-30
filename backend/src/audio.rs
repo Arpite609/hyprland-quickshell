@@ -179,7 +179,7 @@ pub fn spawn_audio_watcher(emitter: Emitter, hardware_open: Arc<AtomicBool>) {
                             if (line.contains("sink") || line.contains("server"))
                                 && (line.contains("change") || line.contains("new") || line.contains("remove"))
                             {
-                                if last_query.elapsed() >= Duration::from_millis(16) {
+                                if last_query.elapsed() >= Duration::from_millis(6) {
                                     last_query = Instant::now();
                                     emit_if_changed(&emitter, &last, false);
                                     if hardware_open.load(Ordering::Relaxed)
