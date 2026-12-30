@@ -45,6 +45,12 @@ ShellRoot {
             islandRoot.showTemporaryPill(1100);
             clockWidget.showLock(keyName, active);
         }
+        function onBatteryEventTriggered(level, charging, reason, statusText) {
+            if (islandRoot.autoHideMode && !islandRoot.isExpanded) {
+                islandRoot.showTemporaryPill(reason === "low" ? 3600 : 3000);
+            }
+            clockWidget.showBattery(level, charging, reason, statusText);
+        }
     }
 
     // ---------------------------------------------------------
@@ -690,6 +696,9 @@ ShellRoot {
                         id: clockWidget
                         anchors.fill: parent
                         isExpanded: islandRoot.isClockActive
+                        batteryLevel: statusManager.batteryLevel
+                        isCharging: statusManager.isCharging
+                        suppressOsdBars: islandRoot.mode === "hardware"
 
                         onIsVerticallyExpandedChanged: {
                             if (isVerticallyExpanded && islandRoot.autoHideMode) {
@@ -795,11 +804,11 @@ ShellRoot {
                     if (!islandRoot.isExpanded) return 0;
                     if (islandRoot.mode === "wallpaper") return 215;
                     if (islandRoot.mode === "apps") return Math.round(screenH * 0.5) - 62;
-                    if (islandRoot.mode === "lyrics") return 140;
+                    if (islandRoot.mode === "lyrics") return 215;
                     if (islandRoot.mode === "music") return 175;
                     if (islandRoot.mode === "calendar") return 310;
-                    if (islandRoot.mode === "network") return 410; // <--- Expanded from 365 to 410
-                    if (islandRoot.mode === "hardware") return 275;
+                    if (islandRoot.mode === "network") return 350; // <--- Expanded from 365 to 410
+                    if (islandRoot.mode === "hardware") return 350;
                     if (islandRoot.mode === "power") return 250;
                     return 0;
                 }
@@ -1005,7 +1014,12 @@ ShellRoot {
                             backend: statusManager
                             trackTitle: mainPlayer.trackTitle
                             trackArtist: mainPlayer.trackArtist
+                            trackDurationSec: mainPlayer.lengthSec
                             currentPositionSec: mainPlayer.positionSec
+                            isPlaying: mainPlayer.isPlaying
+                            anchorPos: mainPlayer.anchorPos
+                            anchorTime: mainPlayer.anchorTime
+                            onSeekRequested: (sec) => mainPlayer.performSeek(sec)
                         }
                     }
 

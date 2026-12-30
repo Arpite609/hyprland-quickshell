@@ -255,79 +255,6 @@ fn get_power_profile() -> String {
         .unwrap_or_else(|| "balanced".to_string())
 }
 
-pub fn read_and_emit_battery(emitter: &Emitter, last_profile: &Arc<std::sync::Mutex<String>>) {
-    let profile = get_power_profile();
-    if let Ok(mut guard) = last_profile.lock() {
-        *guard = profile.clone();
-    }
-
-    let Some(bat_dir) = find_battery_dir() else {
-        emitter.emit(&Event::Battery {
-            level: 100,
-            charging: true,
-            status_text: "AC Power".to_string(),
-            power_profile: profile,
-        });
-        return;
-    };
-
-    let level = read_int_file(&bat_dir.join("capacity"))
-        .unwrap_or(100)
-        .clamp(0, 100) as i32;
-    let status_raw = fs::read_to_string(bat_dir.join("status"))
-        .unwrap_or_else(|_| "Discharging".to_string())
-        .trim()
-        .to_lowercase();
-    let charging = matches!(
-        status_raw.as_str(),
-        "charging" | "full" | "fully-charged" | "not charging"
-    );
-
-    // Pure sysfs time-to-empty / time-to-full estimation (zero `upower` forks!)
-    let mut time_str = String::new();
-    let energy_now = read_int_file(&bat_dir.join("energy_now"))
-        .or_else(|| read_int_file(&bat_dir.join("charge_now")));
-    let energy_full = read_int_file(&bat_dir.join("energy_full"))
-        .or_else(|| read_int_file(&bat_dir.join("charge_full")));
-    let power_now = read_int_file(&bat_dir.join("power_now"))
-        .or_else(|| read_int_file(&bat_dir.join("current_now")));
-
-    if let (Some(now), Some(full), Some(rate)) = (energy_now, energy_full, power_now) {
-        if rate > 0 {
-            if status_raw == "discharging" {
-                let hrs = now as f64 / rate as f64;
-                let f = format_hours(hrs);
-                if !f.is_empty() {
-                    time_str = format!("{} left", f);
-                }
-            } else if status_raw == "charging" && full > now {
-                let hrs = (full - now) as f64 / rate as f64;
-                let f = format_hours(hrs);
-                if !f.is_empty() {
-                    time_str = format!("{} to full", f);
-                }
-            }
-        }
-    }
-
-    let status_text = if !time_str.is_empty() {
-        time_str
-    } else if status_raw == "full" {
-        "Full".to_string()
-    } else if charging {
-        "Charging".to_string()
-    } else {
-        "On Battery".to_string()
-    };
-
-    emitter.emit(&Event::Battery {
-        level,
-        charging,
-        status_text,
-        power_profile: profile,
-    });
-}
-
 pub fn set_power_profile(profile: &str, emitter: &Emitter, last_profile: &Arc<std::sync::Mutex<String>>) {
     let _ = ProcCommand::new("powerprofilesctl")
         .args(["set", profile])
@@ -346,15 +273,185 @@ pub fn set_idle_inhibited(inhibit: bool) {
         .status();
 }
 
-pub fn spawn_battery_watcher(emitter: Emitter, poll_trigger: Arc<AtomicI32>, last_profile: Arc<std::sync::Mutex<String>>) {
+fn find_ac_online() -> Option<bool> {
+    let entries = fs::read_dir("/sys/class/power_supply").ok()?;
+    let mut found_mains = false;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if let Ok(t) = fs::read_to_string(p.join("type")) {
+            if t.trim().eq_ignore_ascii_case("mains") {
+                found_mains = true;
+                if read_int_file(&p.join("online")).unwrap_or(0) != 0 {
+                    return Some(true);
+                }
+            }
+        }
+    }
+    if found_mains { Some(false) } else { None }
+}
+
+fn emit_battery_with_profile(emitter: &Emitter, profile: String) {
+    let Some(bat_dir) = find_battery_dir() else {
+        emitter.emit(&Event::Battery {
+            level: 100,
+            charging: true,
+            status_text: "AC Power".to_string(),
+            power_profile: profile,
+        });
+        return;
+    };
+
+    let level = read_int_file(&bat_dir.join("capacity"))
+        .unwrap_or(100)
+        .clamp(0, 100) as i32;
+    let status_raw = fs::read_to_string(bat_dir.join("status"))
+        .unwrap_or_else(|_| "Discharging".to_string())
+        .trim()
+        .to_lowercase();
+
+    // Mains `online` flips instantly in sysfs, avoiding EC status lag on USB-C PD
+    let charging = match find_ac_online() {
+        Some(online) => online,
+        None => matches!(
+            status_raw.as_str(),
+            "charging" | "full" | "fully-charged" | "not charging"
+        ),
+    };
+
+    let mut time_str = String::new();
+    let energy_now = read_int_file(&bat_dir.join("energy_now"))
+        .or_else(|| read_int_file(&bat_dir.join("charge_now")));
+    let energy_full = read_int_file(&bat_dir.join("energy_full"))
+        .or_else(|| read_int_file(&bat_dir.join("charge_full")));
+    let power_now = read_int_file(&bat_dir.join("power_now"))
+        .or_else(|| read_int_file(&bat_dir.join("current_now")));
+
+    if let (Some(now), Some(full), Some(rate)) = (energy_now, energy_full, power_now) {
+        if rate > 0 {
+            if !charging {
+                let hrs = now as f64 / rate as f64;
+                let f = format_hours(hrs);
+                if !f.is_empty() {
+                    time_str = format!("{} left", f);
+                }
+            } else if full > now {
+                let hrs = (full - now) as f64 / rate as f64;
+                let f = format_hours(hrs);
+                if !f.is_empty() {
+                    time_str = format!("{} to full", f);
+                }
+            }
+        }
+    }
+
+    let status_text = if !time_str.is_empty() {
+        time_str
+    } else if status_raw == "full" || (charging && level >= 100) {
+        "Full".to_string()
+    } else if charging {
+        "Charging".to_string()
+    } else {
+        "On Battery".to_string()
+    };
+
+    emitter.emit(&Event::Battery {
+        level,
+        charging,
+        status_text,
+        power_profile: profile,
+    });
+}
+
+pub fn read_and_emit_battery(emitter: &Emitter, last_profile: &Arc<std::sync::Mutex<String>>) {
+    let profile = get_power_profile();
+    if let Ok(mut guard) = last_profile.lock() {
+        *guard = profile.clone();
+    }
+    emit_battery_with_profile(emitter, profile);
+}
+
+fn read_cached_profile(last_profile: &Arc<std::sync::Mutex<String>>) -> String {
+    last_profile
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| "balanced".to_string())
+}
+
+fn open_uevent_socket() -> Option<i32> {
+    unsafe {
+        let fd = libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+            libc::NETLINK_KOBJECT_UEVENT,
+        );
+        if fd < 0 {
+            return None;
+        }
+        let mut addr: libc::sockaddr_nl = std::mem::zeroed();
+        addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+        addr.nl_pid = std::process::id();
+        addr.nl_groups = 1; // kernel uevent broadcast group
+
+        if libc::bind(
+            fd,
+            &addr as *const libc::sockaddr_nl as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+        ) < 0
+        {
+            libc::close(fd);
+            return None;
+        }
+        Some(fd)
+    }
+}
+
+/// Instant kernel uevent-driven battery & AC watcher (zero-fork on plug/unplug).
+pub fn spawn_battery_watcher(
+    emitter: Emitter,
+    poll_trigger: Arc<AtomicI32>,
+    last_profile: Arc<std::sync::Mutex<String>>,
+) {
     thread::spawn(move || {
         read_and_emit_battery(&emitter, &last_profile);
+        let uevent_fd = open_uevent_socket();
+        let mut buf = [0u8; 4096];
         let mut ticks = 0u32;
+
         loop {
-            thread::sleep(Duration::from_secs(1));
-            ticks += 1;
+            let mut got_power_uevent = false;
+
+            if let Some(fd) = uevent_fd {
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let ret = unsafe { libc::poll(&mut pfd, 1, 1000) };
+                if ret > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                    let n = unsafe {
+                        libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0)
+                    };
+                    if n > 0 {
+                        let slice = &buf[..n as usize];
+                        if slice.windows(12).any(|w| w == b"power_supply") {
+                            got_power_uevent = true;
+                        }
+                    }
+                } else {
+                    ticks += 1;
+                }
+            } else {
+                thread::sleep(Duration::from_secs(1));
+                ticks += 1;
+            }
+
             let forced = poll_trigger.swap(0, Ordering::Relaxed) > 0;
-            if forced || ticks >= 15 {
+
+            if got_power_uevent {
+                // Emit immediately using cached profile (zero subprocess fork delay)
+                emit_battery_with_profile(&emitter, read_cached_profile(&last_profile));
+                ticks = 0;
+            } else if forced || ticks >= 15 {
                 ticks = 0;
                 read_and_emit_battery(&emitter, &last_profile);
             }

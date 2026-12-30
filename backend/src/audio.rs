@@ -68,30 +68,64 @@ pub fn query_audio_streams(emitter: &Emitter) {
         return;
     };
     let text = String::from_utf8_lossy(&out.stdout);
-    let mut in_streams = false;
+    let mut in_audio = false;
+    let mut section = "";
     let mut streams = Vec::new();
 
     for line in text.lines() {
         let trimmed = line.trim();
-        if trimmed.ends_with("Streams:") {
-            in_streams = true;
+
+        if trimmed == "Audio" {
+            in_audio = true;
+            section = "";
             continue;
         }
-        if in_streams {
-            if trimmed.is_empty() || trimmed.starts_with("Video") || trimmed.starts_with("Settings") {
-                break;
-            }
-            let cleaned = trimmed.trim_start_matches(|c: char| !c.is_ascii_digit());
-            if let Some(dot) = cleaned.find('.') {
-                let id = cleaned[..dot].trim();
-                let rest = cleaned[dot + 1..].trim();
-                let name = rest.split('[').next().unwrap_or(rest).trim();
-                if !id.is_empty() && !name.is_empty() && id.chars().all(|c| c.is_ascii_digit()) {
-                    streams.push(AudioStream {
-                        id: id.to_string(),
-                        name: name.to_string(),
-                    });
-                }
+        if !in_audio {
+            continue;
+        }
+        if trimmed == "Video" || trimmed == "Settings" {
+            break;
+        }
+
+        if trimmed.ends_with("Sinks:") {
+            section = "sinks";
+            continue;
+        } else if trimmed.ends_with("Streams:") {
+            section = "streams";
+            continue;
+        } else if trimmed.ends_with("Sources:")
+            || trimmed.ends_with("Devices:")
+            || trimmed.ends_with("Filters:")
+        {
+            section = "";
+            continue;
+        }
+
+        if section.is_empty() {
+            continue;
+        }
+
+        // Skip tree-only lines or PipeWire port routing lines (e.g. "output_FL > ...")
+        if trimmed.is_empty() || trimmed == "│" || trimmed.contains('>') || trimmed.contains('<') {
+            continue;
+        }
+
+        let is_default = section == "sinks" && trimmed.contains('*');
+        let cleaned = trimmed.trim_start_matches(|c: char| !c.is_ascii_digit());
+        if let Some(dot) = cleaned.find('.') {
+            let id = cleaned[..dot].trim();
+            let rest = cleaned[dot + 1..].trim();
+            let name = rest.split('[').next().unwrap_or(rest).trim();
+            if !id.is_empty() && !name.is_empty() && id.chars().all(|c| c.is_ascii_digit()) {
+                let prefix = if section == "sinks" {
+                    if is_default { "★ " } else { "󰓃 " }
+                } else {
+                    "󰋋 "
+                };
+                streams.push(AudioStream {
+                    id: id.to_string(),
+                    name: format!("{}{}", prefix, name),
+                });
             }
         }
     }
@@ -139,16 +173,19 @@ pub fn spawn_audio_watcher(emitter: Emitter, hardware_open: Arc<AtomicBool>) {
                     if let Some(stdout) = proc_child.stdout.take() {
                         let reader = BufReader::new(stdout);
                         let mut last_query = Instant::now() - Duration::from_secs(1);
+                        let mut last_streams_query = Instant::now() - Duration::from_secs(1);
 
                         for line in reader.lines().map_while(Result::ok) {
                             if (line.contains("sink") || line.contains("server"))
                                 && (line.contains("change") || line.contains("new") || line.contains("remove"))
                             {
-                                // Debounce rapid PipeWire bursts
-                                if last_query.elapsed() >= Duration::from_millis(60) {
+                                if last_query.elapsed() >= Duration::from_millis(16) {
                                     last_query = Instant::now();
                                     emit_if_changed(&emitter, &last, false);
-                                    if hardware_open.load(Ordering::Relaxed) {
+                                    if hardware_open.load(Ordering::Relaxed)
+                                        && last_streams_query.elapsed() >= Duration::from_millis(500)
+                                    {
+                                        last_streams_query = Instant::now();
                                         query_audio_streams(&emitter);
                                     }
                                 }

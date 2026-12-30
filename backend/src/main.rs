@@ -179,8 +179,12 @@ fn main() {
                 let hp = media_has_playing.clone();
                 thread::spawn(move || media::query_and_emit_media(&e, &hp));
             }
-            Command::FetchLyrics { title, artist } => {
-                web::fetch_lyrics_async(web_cache.clone(), emitter.clone(), title, artist);
+            Command::FetchLyrics {
+                title,
+                artist,
+                duration,
+            } => {
+                web::fetch_lyrics_async(web_cache.clone(), emitter.clone(), title, artist, duration);
             }
             Command::FetchWeather { force } => {
                 web::fetch_weather_async(

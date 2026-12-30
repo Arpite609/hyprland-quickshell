@@ -13,6 +13,7 @@ Item {
     // ---------------------------------------------------------
     signal brightnessHardwareChanged(int level)
     signal lockKeyChanged(string keyName, bool active)
+    signal batteryEventTriggered(int level, bool charging, string reason, string statusText)
     signal mediaUpdated()
     signal lyricsReceived(var payload)
     signal weatherReceived(var payload)
@@ -28,6 +29,8 @@ Item {
     property string powerProfile: "balanced"
     property bool idleInhibited: false
     property bool batterySaverActive: false
+    property bool _batteryInitialized: false
+    property int _lastLowBatAlertTier: 100
 
     // ---------------------------------------------------------
     // SYSTEM STATES: HARDWARE & AUDIO
@@ -197,12 +200,47 @@ Item {
             audioStreamsList = ev.streams || [];
             break;
 
-        case "battery":
-            batteryLevel = Math.max(0, Math.min(100, ev.level));
-            isCharging = !!ev.charging;
-            statusText = ev.status_text || (isCharging ? "Charging" : "On Battery");
+        case "battery": {
+            let newLevel = Math.max(0, Math.min(100, ev.level));
+            let newCharging = !!ev.charging;
+            let newStatus = ev.status_text || (newCharging ? "Charging" : "On Battery");
+
+            let prevCharging = isCharging;
+            let prevLevel = batteryLevel;
+
+            batteryLevel = newLevel;
+            isCharging = newCharging;
+            statusText = newStatus;
             if (ev.power_profile) powerProfile = ev.power_profile;
+
+            if (!_batteryInitialized) {
+                _batteryInitialized = true;
+                if (!newCharging && newLevel < 30) {
+                    _lastLowBatAlertTier = newLevel <= 10 ? 10 : (newLevel <= 20 ? 20 : 30);
+                    batteryEventTriggered(newLevel, false, "low", newStatus);
+                }
+            } else if (newCharging !== prevCharging) {
+                if (newCharging) {
+                    _lastLowBatAlertTier = 100;
+                    batteryEventTriggered(newLevel, true, "plugged", newStatus);
+                } else {
+                    let reason = newLevel < 30 ? "low" : "unplugged";
+                    if (newLevel < 30) {
+                        _lastLowBatAlertTier = newLevel <= 10 ? 10 : (newLevel <= 20 ? 20 : 30);
+                    }
+                    batteryEventTriggered(newLevel, false, reason, newStatus);
+                }
+            } else if (!newCharging && newLevel < 30) {
+                let tier = newLevel <= 10 ? 10 : (newLevel <= 20 ? 20 : 30);
+                if (prevLevel >= 30 || tier < _lastLowBatAlertTier) {
+                    _lastLowBatAlertTier = tier;
+                    batteryEventTriggered(newLevel, false, "low", newStatus);
+                }
+            } else if (newLevel >= 30) {
+                _lastLowBatAlertTier = 100;
+            }
             break;
+        }
 
         case "network_status":
             wifiEnabled = !!ev.wifi_enabled;
@@ -388,8 +426,13 @@ Item {
     }
 
     // Lyrics & Weather
-    function fetchLyrics(title, artist) {
-        sendCmd({ cmd: "fetch_lyrics", title: title || "", artist: artist || "" });
+    function fetchLyrics(title, artist, duration) {
+        sendCmd({
+            cmd: "fetch_lyrics",
+            title: title || "",
+            artist: artist || "",
+            duration: (typeof duration === "number" && duration > 0) ? duration : 0
+        });
     }
 
     function fetchWeather(force) {

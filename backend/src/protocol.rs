@@ -131,9 +131,20 @@ pub struct MediaPlayerInfo {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
+    pub struct LyricWord {
+        pub time: f64,
+        pub end: f64,
+        pub text: String,
+    }
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct LyricLine {
     pub time: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_time: Option<f64>,
     pub lyric: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<LyricWord>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -253,6 +264,8 @@ pub enum Command {
     FetchLyrics {
         title: String,
         artist: String,
+        #[serde(default)]
+        duration: Option<f64>,
     },
     FetchWeather {
         force: Option<bool>,

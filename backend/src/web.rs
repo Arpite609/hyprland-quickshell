@@ -1,4 +1,4 @@
-use crate::protocol::{Emitter, Event, LyricLine, WeatherForecastDay, WeatherInterval};
+use crate::protocol::{Emitter, Event, LyricLine, LyricWord, WeatherForecastDay, WeatherInterval};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::process::{Command as ProcCommand, Stdio};
@@ -34,9 +34,30 @@ impl WebCache {
     }
 }
 
+fn is_generic_artist(artist: &str) -> bool {
+    let lower = artist.trim().to_lowercase();
+    lower.is_empty()
+        || matches!(
+            lower.as_str(),
+            "unknown artist"
+                | "firefox"
+                | "chromium"
+                | "chrome"
+                | "brave"
+                | "zen"
+                | "vivaldi"
+                | "opera"
+                | "edge"
+                | "vlc"
+                | "mpv"
+        )
+}
+
 fn clean_query(s: &str) -> String {
     let mut out = s.to_string();
-    // Strip parenthetical/bracketed tags like (Official Video), [Remastered], (feat. ...)
+    if let Some(pos) = out.to_lowercase().rfind(" - topic") {
+        out.truncate(pos);
+    }
     for (open, close) in [('(', ')'), ('[', ']')] {
         loop {
             let lower = out.to_lowercase();
@@ -44,8 +65,8 @@ fn clean_query(s: &str) -> String {
             let Some(end_rel) = lower[start..].find(close) else { break };
             let inside = &lower[start + 1..start + end_rel];
             let noisy = [
-                "feat.", "ft.", "official", "video", "audio", "remastered", "lyrics", "remix",
-                "version",
+                "feat.", "ft.", "official", "video", "audio", "remastered", "lyrics", "lyric",
+                "remix", "version", "visualizer", "hd", "4k", "mv",
             ]
             .iter()
             .any(|k| inside.contains(k));
@@ -56,10 +77,37 @@ fn clean_query(s: &str) -> String {
             }
         }
     }
-    if let Some(dash) = out.find(" - ") {
-        out.truncate(dash);
+    if let Some(pipe) = out.find(" | ") {
+        out.truncate(pipe);
     }
     out.trim().to_string()
+}
+
+fn resolve_title_and_artist(raw_title: &str, raw_artist: &str) -> (String, String) {
+    let cleaned_artist = if is_generic_artist(raw_artist) {
+        String::new()
+    } else {
+        clean_query(raw_artist)
+    };
+
+    let cleaned_title = clean_query(raw_title);
+
+    if cleaned_artist.is_empty() {
+        if let Some((left, right)) = cleaned_title.split_once(" - ") {
+            let l = left.trim();
+            let r = right.trim();
+            if !l.is_empty() && !r.is_empty() {
+                return (r.to_string(), l.to_string());
+            }
+        }
+    }
+
+    let final_title = match cleaned_title.find(" - ") {
+        Some(dash) if !cleaned_artist.is_empty() => cleaned_title[..dash].trim().to_string(),
+        _ => cleaned_title,
+    };
+
+    (final_title, cleaned_artist)
 }
 
 fn url_encode(input: &str) -> String {
@@ -76,39 +124,127 @@ fn url_encode(input: &str) -> String {
     out
 }
 
+fn parse_timestamp(ts: &str) -> Option<f64> {
+    let ts = ts.trim();
+    let colon = ts.find(':')?;
+    let mins = ts[..colon].parse::<f64>().ok()?;
+    let rest = &ts[colon + 1..];
+
+    let (secs_str, frac_str) = if let Some(dot) = rest.find('.') {
+        (&rest[..dot], &rest[dot + 1..])
+    } else if let Some(c2) = rest.find(':') {
+        (&rest[..c2], &rest[c2 + 1..])
+    } else {
+        (rest, "0")
+    };
+
+    let secs = secs_str.parse::<f64>().ok()?;
+    let frac = format!("0.{}", frac_str).parse::<f64>().ok()?;
+    Some(mins * 60.0 + secs + frac)
+}
+
+/// Parses Enhanced LRC word tags (`<mm:ss.xx>word`) if present, returning (clean_text, words).
+fn parse_elrc_words(raw_lyric: &str) -> (String, Vec<LyricWord>) {
+    if !raw_lyric.contains('<') || !raw_lyric.contains('>') {
+        return (raw_lyric.trim().to_string(), Vec::new());
+    }
+
+    let mut clean_parts: Vec<String> = Vec::new();
+    let mut timed_chunks: Vec<(f64, String)> = Vec::new();
+    let mut rest = raw_lyric;
+    let mut saw_tag = false;
+
+    while let Some(open) = rest.find('<') {
+        let before = &rest[..open];
+        if !before.trim().is_empty() && !saw_tag {
+            clean_parts.push(before.trim().to_string());
+        }
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('>') else {
+            break;
+        };
+        let ts_str = &after_open[..close];
+        rest = &after_open[close + 1..];
+
+        let next_open = rest.find('<').unwrap_or(rest.len());
+        let chunk = &rest[..next_open];
+        rest = &rest[next_open..];
+
+        if let Some(t) = parse_timestamp(ts_str) {
+            saw_tag = true;
+            let trimmed = chunk.trim();
+            if !trimmed.is_empty() {
+                clean_parts.push(trimmed.to_string());
+                timed_chunks.push((t, trimmed.to_string()));
+            }
+        }
+    }
+
+    if !saw_tag {
+        return (raw_lyric.trim().to_string(), Vec::new());
+    }
+
+    let mut words = Vec::with_capacity(timed_chunks.len());
+    for i in 0..timed_chunks.len() {
+        let (start, ref text) = timed_chunks[i];
+        let end = if i + 1 < timed_chunks.len() {
+            timed_chunks[i + 1].0.max(start + 0.06)
+        } else {
+            start + 0.35
+        };
+        words.push(LyricWord {
+            time: start,
+            end,
+            text: text.clone(),
+        });
+    }
+
+    (clean_parts.join(" "), words)
+}
+
 fn parse_lrc(text: &str) -> Vec<LyricLine> {
-    let mut parsed = Vec::new();
+    let mut parsed: Vec<LyricLine> = Vec::new();
+
     for raw_line in text.lines() {
-        let line = raw_line.trim();
-        if !line.starts_with('[') {
+        let mut cursor = raw_line.trim();
+        let mut timestamps: Vec<f64> = Vec::new();
+
+        while cursor.starts_with('[') {
+            let Some(end) = cursor.find(']') else { break };
+            let ts_str = &cursor[1..end];
+            if let Some(t) = parse_timestamp(ts_str) {
+                timestamps.push(t);
+                cursor = cursor[end + 1..].trim_start();
+            } else {
+                break;
+            }
+        }
+
+        if timestamps.is_empty() {
             continue;
         }
-        let Some(end) = line.find(']') else { continue };
-        let ts = &line[1..end];
-        let lyric = line[end + 1..].trim();
-        if lyric.is_empty()
-            || lyric
+
+        let (clean_lyric, words) = parse_elrc_words(cursor);
+        if clean_lyric.is_empty()
+            || clean_lyric
                 .chars()
                 .all(|c| matches!(c, '*' | '~' | '♫' | '♪' | '-' | ' '))
         {
             continue;
         }
-        let Some(colon) = ts.find(':') else { continue };
-        let Some(dot) = ts.find('.') else { continue };
-        if dot <= colon {
-            continue;
+
+        for t in timestamps {
+            parsed.push(LyricLine {
+                time: t,
+                end_time: None,
+                lyric: clean_lyric.clone(),
+                words: words.clone(),
+            });
         }
-        let Ok(mins) = ts[..colon].parse::<f64>() else { continue };
-        let Ok(secs) = ts[colon + 1..dot].parse::<f64>() else { continue };
-        let frac_str = &ts[dot + 1..];
-        let Ok(frac_val) = format!("0.{}", frac_str).parse::<f64>() else { continue };
-        let total = mins * 60.0 + secs + frac_val;
-        parsed.push(LyricLine {
-            time: total,
-            lyric: lyric.to_string(),
-        });
     }
+
     parsed.sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap_or(std::cmp::Ordering::Equal));
+
     let mut deduped: Vec<LyricLine> = Vec::with_capacity(parsed.len());
     for item in parsed {
         if deduped
@@ -119,6 +255,19 @@ fn parse_lrc(text: &str) -> Vec<LyricLine> {
             deduped.push(item);
         }
     }
+
+    for i in 0..deduped.len() {
+        let next_start = deduped.get(i + 1).map(|next| next.time);
+        if let Some(next_t) = next_start {
+            deduped[i].end_time = Some(next_t);
+            if let Some(last_w) = deduped[i].words.last_mut() {
+                if next_t > last_w.time {
+                    last_w.end = next_t.min(last_w.time + 2.5);
+                }
+            }
+        }
+    }
+
     deduped
 }
 
@@ -128,18 +277,64 @@ fn parse_plain(text: &str) -> Vec<LyricLine> {
         .filter(|l| !l.is_empty())
         .map(|l| LyricLine {
             time: -1.0,
+            end_time: None,
             lyric: l.to_string(),
+            words: Vec::new(),
         })
         .collect()
 }
 
-pub fn fetch_lyrics_async(cache: Arc<WebCache>, emitter: Emitter, title: String, artist: String) {
-    let clean_t = clean_query(&title);
-    let clean_a = if artist.is_empty() || artist == "Unknown Artist" {
-        String::new()
-    } else {
-        clean_query(&artist)
-    };
+fn pick_best_lrclib_candidate<'a>(items: &'a [Value], duration: Option<f64>) -> Option<&'a Value> {
+    let target_dur = duration.filter(|d| *d > 5.0);
+
+    items.iter().max_by(|a, b| {
+        let score = |it: &Value| -> f64 {
+            let has_synced = it
+                .get("syncedLyrics")
+                .and_then(|v| v.as_str())
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            let has_plain = it
+                .get("plainLyrics")
+                .and_then(|v| v.as_str())
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+
+            let mut s = if has_synced {
+                1000.0
+            } else if has_plain {
+                100.0
+            } else {
+                0.0
+            };
+
+            if let (Some(td), Some(cand_dur)) = (target_dur, it.get("duration").and_then(|v| v.as_f64())) {
+                let diff = (cand_dur - td).abs();
+                if diff <= 2.5 {
+                    s += 120.0 - diff * 10.0;
+                } else if diff <= 8.0 {
+                    s += 60.0 - diff * 4.0;
+                } else {
+                    s -= diff.min(80.0);
+                }
+            }
+            s
+        };
+
+        score(a)
+            .partial_cmp(&score(b))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    })
+}
+
+pub fn fetch_lyrics_async(
+    cache: Arc<WebCache>,
+    emitter: Emitter,
+    title: String,
+    artist: String,
+    duration: Option<f64>,
+) {
+    let (clean_t, clean_a) = resolve_title_and_artist(&title, &artist);
 
     if clean_t.is_empty() || clean_t == "No Media Playing" {
         emitter.emit(&Event::Lyrics {
@@ -172,7 +367,7 @@ pub fn fetch_lyrics_async(cache: Arc<WebCache>, emitter: Emitter, title: String,
         title: title.clone(),
         artist: artist.clone(),
         loading: true,
-        status: "Searching lyrics...".to_string(),
+        status: "Searching synced lyrics...".to_string(),
         synced: false,
         lines: Vec::new(),
     });
@@ -210,47 +405,88 @@ pub fn fetch_lyrics_async(cache: Arc<WebCache>, emitter: Emitter, title: String,
             }
         }
 
-        // 2. Fetch from lrclib.net using native Rust TLS (zero `curl` forks!)
-        let query = if clean_a.is_empty() {
-            clean_t.clone()
-        } else {
-            format!("{} {}", clean_t, clean_a)
-        };
-        let url = format!("https://lrclib.net/api/search?q={}", url_encode(&query));
-
-        let result = cache
-            .agent
-            .get(&url)
-            .call()
-            .ok()
-            .and_then(|resp| resp.into_json::<Value>().ok());
-
         let mut synced = false;
         let mut lines = Vec::new();
         let mut status = "No lyrics found".to_string();
 
-        if let Some(Value::Array(items)) = result {
-            if let Some(best) = items.iter().find(|it| {
-                it.get("syncedLyrics")
-                    .and_then(|v| v.as_str())
-                    .map(|s| !s.trim().is_empty())
-                    .unwrap_or(false)
-            }) {
-                if let Some(s) = best.get("syncedLyrics").and_then(|v| v.as_str()) {
-                    lines = parse_lrc(s);
-                    if !lines.is_empty() {
+        // 2. Try LRCLIB exact-match endpoint when track + artist + duration are available
+        if !clean_a.is_empty() {
+            let mut get_url = format!(
+                "https://lrclib.net/api/get?track_name={}&artist_name={}",
+                url_encode(&clean_t),
+                url_encode(&clean_a)
+            );
+            if let Some(d) = duration.filter(|v| *v > 5.0) {
+                get_url.push_str(&format!("&duration={}", d.round() as i64));
+            }
+
+            if let Some(obj) = cache
+                .agent
+                .get(&get_url)
+                .call()
+                .ok()
+                .and_then(|resp| resp.into_json::<Value>().ok())
+            {
+                if let Some(s) = obj.get("syncedLyrics").and_then(|v| v.as_str()) {
+                    let parsed = parse_lrc(s);
+                    if !parsed.is_empty() {
+                        lines = parsed;
                         synced = true;
                         status.clear();
                     }
                 }
-            } else if let Some(plain) = items
-                .first()
-                .and_then(|it| it.get("plainLyrics"))
-                .and_then(|v| v.as_str())
-            {
-                lines = parse_plain(plain);
-                if !lines.is_empty() {
-                    status.clear();
+            }
+        }
+
+        // 3. Fall back to LRCLIB search with duration-proximity scoring
+        if lines.is_empty() {
+            let query = if clean_a.is_empty() {
+                clean_t.clone()
+            } else {
+                format!("{} {}", clean_t, clean_a)
+            };
+            let url = format!("https://lrclib.net/api/search?q={}", url_encode(&query));
+
+            let mut result = cache
+                .agent
+                .get(&url)
+                .call()
+                .ok()
+                .and_then(|resp| resp.into_json::<Value>().ok());
+
+            let is_empty_arr = matches!(&result, Some(Value::Array(v)) if v.is_empty());
+            if (result.is_none() || is_empty_arr) && !clean_a.is_empty() {
+                let fallback_url = format!("https://lrclib.net/api/search?q={}", url_encode(&clean_t));
+                result = cache
+                    .agent
+                    .get(&fallback_url)
+                    .call()
+                    .ok()
+                    .and_then(|resp| resp.into_json::<Value>().ok());
+            }
+
+            if let Some(Value::Array(items)) = result {
+                if let Some(best) = pick_best_lrclib_candidate(&items, duration) {
+                    if let Some(s) = best
+                        .get("syncedLyrics")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        lines = parse_lrc(s);
+                        if !lines.is_empty() {
+                            synced = true;
+                            status.clear();
+                        }
+                    } else if let Some(plain) = best
+                        .get("plainLyrics")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        lines = parse_plain(plain);
+                        if !lines.is_empty() {
+                            status.clear();
+                        }
+                    }
                 }
             }
         }
